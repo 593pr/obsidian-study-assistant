@@ -1,0 +1,65 @@
+[
+  {
+    "days_ago": 26,
+    "topic": "混合检索",
+    "detail": "手写 BM25 + 向量分数融合，先归一化再加权",
+    "minutes": 90,
+    "confidence": 3
+  },
+  {
+    "days_ago": 20,
+    "topic": "Markdown 切块",
+    "detail": "按标题切、标题路径拼进编码文本，代码块里的井号不算标题",
+    "minutes": 60,
+    "confidence": 4
+  },
+  {
+    "days_ago": 14,
+    "topic": "工具幂等",
+    "detail": "UNIQUE 约束被「SSE 流式 / SSE 流式输出」打穿，改成归一化 + 相似度判定",
+    "minutes": 75,
+    "confidence": 3
+  },
+  {
+    "days_ago": 9,
+    "topic": "时间查询",
+    "detail": "把长期记忆拆成两条路：语义走检索，时间走 SQL",
+    "minutes": 45,
+    "confidence": 4
+  },
+  {
+    "days_ago": 7,
+    "topic": "拒答阈值",
+    "detail": "域内最高分 0.79、域外 0.45，阈值取 0.55",
+    "minutes": 50,
+    "confidence": 3
+  },
+  {
+    "days_ago": 5,
+    "topic": "混合检索权重",
+    "detail": "两路召回重合率过高时融合失效，先拉开召回深度再谈权重",
+    "minutes": 40,
+    "confidence": 2
+  },
+  {
+    "days_ago": 3,
+    "topic": "切块与引用",
+    "detail": "引用用 [[文件#标题]] 而不是字符偏移，因为偏移没法验证",
+    "minutes": 35,
+    "confidence": 4
+  },
+  {
+    "days_ago": 2,
+    "topic": "拒答判定",
+    "detail": "正确拒答被关键词规则判成编造，评测规则也要有测试",
+    "minutes": 55,
+    "confidence": 3
+  },
+  {
+    "days_ago": 1,
+    "topic": "工具参数校验",
+    "detail": "参数非法时返回可自纠的话，不要抛 500",
+    "minutes": 30,
+    "confidence": 4
+  }
+]

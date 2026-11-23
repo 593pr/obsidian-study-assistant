@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # 依赖只从 pyproject 来，不再手写第二份清单。
+      # 之前用 `pip install -e . --no-deps` + 手工补包，漏了 langgraph，
+      # 而 tests/test_api.py 会 import api.app → agent.service → graph → langgraph，
+      # 于是「本地能过」和「干净环境能过」变成了两件事。
+      # 现在把重型依赖（torch / sentence-transformers）挪进 embed extra，
+      # 直接装 .[dev] 就够了，不需要 --no-deps。
+      - name: 安装依赖
+        run: |
+          python -m pip install -U pip
+          pip install -e ".[dev]"
+
+      # 显式跑一次导入：缺依赖时这里就报，不用等 pytest 半路 ImportError
+      - name: 导入自检
+        run: python -c "import study_agent.api.app, study_agent.cli; print('import ok')"
+
+      - name: Lint
+        run: ruff check src tests evals
+
+      - name: Test
+        run: pytest -q --no-header
