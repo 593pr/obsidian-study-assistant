@@ -1,322 +1,180 @@
-# obsidian学习助手（study-agent）
+# obsidian学习助手
 
-> 给自己写的学习助手：把 25 篇 Obsidian 笔记变成可检索的知识库，
-> 能回答「我上周学了什么」，能记录学习进度，能在没有依据时明确拒答。
->
-> **它不是 demo —— 我每天都在用它复习 AI Agent 的理论。**
+基于 Obsidian Markdown 笔记的个人学习助手。支持笔记检索与引用、学习记录查询与写入、多轮对话，以及证据不足时拒答。
 
----
+## 功能
 
-## 1. 要解决的问题
+- 按 Markdown 标题切分笔记，使用向量检索与 BM25 关键词检索。
+- 对笔记内容变更做增量索引；支持新增、修改、删除和强制重建。
+- 根据检索到的笔记回答问题，并返回 Obsidian 引用。
+- 将会话、学习记录和薄弱点保存在本地 SQLite 数据库。
+- 通过工具查询时间范围内的学习记录，或记录新的学习进度。
+- 提供命令行工具和 FastAPI 接口，支持 SSE 流式回答。
 
-我有一份 Obsidian 笔记库（`AI学习/`，25 篇 md / 112KB），记录 RAG、LangGraph、MCP、Docker、Postgres 的学习过程。
-问题是：**笔记写完了就不再回头看**。
+## 架构
 
-具体碎掉的地方：
-
-| 我想做的事 | 当时的做法 | 痛在哪 |
-|---|---|---|
-| 回顾上周学了什么 | 翻 `进度追踪/学习进度.md` 的表格 | 只能看日期，不知道「哪些概念真的懂了」 |
-| 查某个概念当时怎么理解的 | 全文搜索关键词 | 搜「重试」命中 12 篇，不知道哪篇最相关 |
-| 检验自己有没有真懂 | 没有 | 没有反馈，理解度自评全是 4 分，没有意义 |
-| 找出薄弱环节 | 靠印象 | 说不清「哪几个概念反复出错」 |
-
-**为什么不用现成工具**：Notion AI / Obsidian Copilot 能问答，但不会记录学习轨迹，也不会针对错题出题。
-这个项目要的是**带记忆、且有边界的学习闭环**，不只是「笔记问答」。
-
----
-
-## 2. 实测结果
-
-| 指标 | 结果 |
-|---|---|
-| 语料 | 25 篇 md / 112 KB → **652 chunks** |
-| 建索引 | 首次 26.5s（含模型加载），二次同步 **0.0s** |
-| 检索（域内） | 4 个真实问题，3 个第 1 命中，最高余弦 **0.795** |
-| 检索（域外） | 「今天成都天气」最高分 **0.446** < 阈值 0.55 → 正确拒答 |
-| 非流式问答 | 32.2s / 910 字 / 2 轮 / **¥0.011** |
-| 流式问答 | 首字 **828 ms**，总 3.0s |
-| 单元测试 | **116 个**（不加载模型、不联网） |
-| 冒烟用例 | 8 个，首轮 7/8（抓到一个幂等 bug），修复后 8/8 |
-| 40 题分层评测 | 历史规则检查 **32/32（平均 4.2s/题，总成本 ¥0.30）**；规则已收紧，需重新运行；推理型 8 题待人工抽查（`evals/report.md`） |
-| 演示语料 | `examples/demo_vault` 5 篇 → 26 chunks，不需要私人库就能跑 |
-
-> **旧版 32/32 不能当成新版结果**：它是旧规则的检查通过率，不是准确率；
-> 当时还会把 `2/11 → 9/11` 颠倒的回答判成通过。新版校验指定数字题的前后关系，
-> 仍不能证明「推理链正确、表述完整」；
-> 而且题目是我照着这份笔记出的，题目与语料同源，天然偏乐观。
-> 推理型题目规则判不了，记成「待人工抽查」，不进分母。**这点在面试里要主动说。**
-
-> **32.2s → 828ms 这两个数字不能直接比。** 流式接口为了首字快，故意跳过工具调用，
-> 并把答案限制在 400 字内。SSE 贡献的是「不用等全文生成完」；少一轮决策、更短的答案也占了一部分。
-> 同一条路径上的公平对比是：非流式 2.41s vs 流式首字 1.37s。
-
----
-
-## 3. 架构（当前实际实现）
-
-```
-                    Obsidian Vault（25 篇 md，持续增长）
-                              │  增量索引：内容 hash（不信 mtime）
-                              ▼
-                    retrieval/indexer.py
-              按标题切块 → 编码时拼标题路径 → 存 chunk
-                              │
-              ┌───────────────┴───────────────┐
-              ▼                               ▼
-   VectorStore（NumPy）                  BM25（rank-bm25）
-   bge-small-zh 向量，归一化后暴力点积      jieba 分词，字面精确匹配
-              └───────────────┬───────────────┘
-                              ▼
-              语义最高分 < 0.55 → 直接拒答（不融合、不进 LLM）
-                              │
-                              ▼
-             min-max 归一化后加权融合（语义 0.6 / BM25 0.4）
-                              │  阈值只看语义原始分：BM25 分没有绝对意义，
-                              │  归一化后最高分恒为 1.0，拿它当阈值等于没有阈值
-                              ▼
-  ┌───────────────────────────────────────────────────────┐
-  │ agent/graph.py（LangGraph：llm ⇄ tools 循环，上限 6 轮）│
-  │  tools: search_notes / list_progress /                │
-  │         log_progress / record_weak_point              │
-  └──────────────┬───────────────────────┬────────────────┘
-                 ▼                       ▼
-      SQLite（sessions / messages /   CLI（index·search·ask·chat·stats）
-              study_log / weak_points） FastAPI（/ask · /ask/stream）
+```text
+Obsidian Markdown
+       │
+       ▼
+标题感知切块 ── 内容哈希增量同步
+       │
+       ├── 向量检索（Sentence Transformers + NumPy）
+       └── 关键词检索（jieba + BM25）
+                  │
+                  ▼
+         相关度阈值与混合排序
+                  │
+                  ▼
+        LangGraph Agent + 工具
+           │              │
+           ▼              ▼
+      LLM API         SQLite
 ```
 
-**这里没有的东西也是设计的一部分**：没有 ChromaDB、没有 Postgres、没有 rerank。
-上一版 README 画了它们，但代码里没有 —— 文档写了自己没做的事，比缺功能更糟。
-取舍理由见第 4 节。
+语义查询使用向量与 BM25 混合检索；时间范围和学习状态查询使用 SQLite。低于相关度阈值时，系统不调用 LLM，并返回未检索到依据的结果。
 
-### 模块职责
+## 设计说明
 
-| 模块 | 文件 | 职责 |
-|---|---|---|
-| 基础设施 | `config.py` `errors.py` `obs.py` `llm.py` `retry.py` | 配置外置、12 类错误、trace id + 成本、LLM 封装、异步退避 |
-| 检索 | `retrieval/chunking.py` `embedder.py` `store.py` `indexer.py` `hybrid.py` | 标题感知切块、向量编码、NumPy 存储、增量同步、BM25+向量融合 |
-| 记忆 | `memory/store.py` `context.py` `legacy.py` | SQLite 会话与学习档案、摘要压缩、历史表格迁移 |
-| 工具 | `tools/base.py` `builtin.py` | 注册与参数校验、错误回填、4 个内置工具 |
-| 编排 | `agent/graph.py` `prompts.py` `service.py` | LangGraph 状态流转、提示词、业务装配（CLI/HTTP 共用） |
-| 服务 | `api/app.py` `schemas.py` | FastAPI + SSE |
-| 评测 | `evals/smoke.py` `evaluate.py` `http_check.py` | 8 冒烟 + 40 题分层 + HTTP 实测 |
+- **本地索引**：向量和文本块保存为 `vectors.npy`、`chunks.jsonl`，不依赖独立向量数据库。适合个人、小规模笔记库。
+- **增量同步**：以文件内容哈希识别变更，不依赖修改时间；支持删除笔记对应的索引内容。
+- **学习记录**：记录写入 SQLite，不修改 Obsidian 原始笔记。相同日期和主题的重复写入会进行幂等处理。
+- **时间查询**：使用 SQL 日期范围查询，避免依赖语义检索来判断日期。
+- **流式回答**：`/ask/stream` 使用单步检索和生成，不调用 Agent 工具；需要查询或写入学习记录时使用 `/ask`。
 
----
+## 快速开始
 
-## 4. 为什么不上 ChromaDB / Postgres / rerank
+需要 Python 3.12 或更高版本。首次建索引时，Sentence Transformers 会下载 embedding 模型；使用完整问答还需要配置兼容 OpenAI API 的模型服务凭证。
 
-这一节是面试里最容易被追问的地方，也是我刻意做了减法的地方。
+### Windows PowerShell
 
-**向量库。** 当前规模：652 chunks × 512 维 float32 ≈ **1.3 MB**，一次全量矩阵乘不到 10 ms。
-引入 ChromaDB 换来的是额外的部署步骤、版本兼容问题和一个看不见的黑盒，收益为零。
-所以 `store.py` 就是一个 `chunks.jsonl` + `vectors.npy` 的暴力检索，`search()` 是唯一边界 ——
-规模到 10 万 chunk，或者需要按元数据做复杂过滤时，换实现不用改上层。
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[embed,dev]"
+Copy-Item examples/demo.env .env
 
-**数据库。** 单用户、单进程、只查「某个日期区间」和「某个主题的错题」，SQLite 足够，
-而且 `clone` 下来零配置就能跑。`resolve_sqlite_path()` 现在会**明确拒绝** `postgresql://`，
-而不是假装支持然后运行时报错 —— 没实现就说不支持。
-
-**rerank。** 需要额外 1GB 模型和冷启动时间。在 11 题测试集上，二阶段重排的增益
-（@1 8→10、@3 9→11）已经被验证过，但把它接进这条链路会显著抬高首字时间，
-而当前问题不是「排得不够准」，是「笔记太少」。先不做，也不在 README 里假装有。
-
----
-
-## 5. 四个关键设计决策
-
-### 5.1 Memory 分两层，长期记忆不用向量
-
-- **语义类查询**（「重试和退避有什么区别」）→ 向量 + BM25
-- **时间/状态类查询**（「我上周学了什么」「哪些概念我标了 3 分」）→ SQL
-
-原因：向量检索对时间和数值几乎无感。问「上周」时，8 月和 11 月的笔记相似度都是 0.7x，排序基本随机。
-时间过滤是 `WHERE day >= ? AND day <= ?`，精确且可解释。
-
-**「最近 7 天」和「上周」不是一个区间。** 以周一 2026-11-23 为今天：
-最近 7 天 = 11-17~11-23（含今天），上周 = 11-16~11-22（上一个自然周）。
-用同一个 `days=7` 回答「上周」，会漏掉上周一、又把今天算进去。所以 `list_progress`
-同时支持 `days`（滚动窗口）和 `start_date`/`end_date`（绝对区间），
-并且把今天日期注入上下文，让模型先换算再查询 —— 模型不知道今天是几号，不告诉它就只会靠猜。
-
-**短期**：最近 N 轮完整保留。**中期**：超过阈值后把最老的几轮压成摘要，摘要落库并记录覆盖位置，重启不会重压。
-
-### 5.2 工具会写数据，所以必须处理副作用
-
-`log_progress` 是唯一有副作用的工具。它**只写自己的 `study_log` 表，不碰手写的笔记文件**：
-直接往 `学习进度.md` 那张复杂表格里追加，格式一错就毁掉几个月的手写记录。
-
-三个必须处理的问题：
-
-1. **幂等**：同一天同一主题不能记两条。第一版只用 `UNIQUE(day, topic)`，被冒烟用例打穿 ——
-   「SSE 流式」和「SSE 流式输出」在数据库眼里是两条，其实是同一个学习动作。
-   现在多一层归一化 + 包含关系 + 0.62 相似度阈值。**数据库约束保证字节相同，业务要的是语义相同**，
-   中间这层没人替你做。
-2. **参数校验**：模型会传 `minutes=9999`、`date=上周`。JSON Schema 先约束，handler 再校验一次，
-   不合法就回一句能自纠的话（带上今天的日期），不抛 500。
-3. **不替用户猜**：`topic` 为空直接拒绝，不编一个主题糊上去。
-
-### 5.3 索引必须支持删除，而且不能只信清单
-
-索引表存 `(path, content_hash)`，每轮同步对比：新增 → 建；改动 → 删旧建新；消失 → 删向量。
-不用 mtime 判断变更 —— Obsidian 同步、git checkout 都会改 mtime 而内容没变。
-
-这里踩过三个坑，都补了回归测试：
-
-| 现象 | 根因 | 现在的做法 |
-|---|---|---|
-| 笔记内容被清空，旧内容还在被检索 | 切不出 chunk 的文件走不到 `upsert`，旧 chunk 永久残留 | 该文件显式 `delete_path` |
-| `vectors.npy` 丢失，同步却报「无需更新」 | 只信 manifest 的 hash，而 manifest 描述的是「上次建过什么」 | 清单说建过、索引里没有 → 重建；manifest 丢失也能删掉已消失的文件 |
-| 索引内容损坏，`--force` 初始化时就报错 | 先加载旧索引，后判断是否强制重建 | `--force` 不读取旧索引与 manifest，从笔记重新编码 |
-| 只有标题的文件产出「正文=标题」的废块 | 无标题兜底逻辑对有标题的空文档也生效了 | 兜底只对「整篇没有标题」生效 |
-
-**清单不可信，索引本身才可信。** 这是三个 bug 的共同教训。
-
-### 5.4 评测必须包含拒答，且不能自称准确率
-
-只测「答对了没」会漏掉最危险的情况：笔记里没有的内容，模型编一个答案。
-
-| 类型 | 数量 | 判什么 |
-|---|---|---|
-| 事实型 | 15 | 关键数字**全部**出现 + 引用指向含该事实的笔记 |
-| 时间型 | 10 | 必须调 `list_progress` + 答出具体日期与记录 |
-| 推理型 | 8 | 规则只查引用文件数，**结论人工抽查** |
-| 拒答型 | 7 | 明确说没有，且不出现被禁的具体内容 |
-
-判定规则自己也出过两次错，现在有单测（`tests/test_evaluate.py`）：
-
-- **漏判**：第一版只要求「命中任意一个关键词」，于是错答案 `9/11 → 0/11` 照样 PASS；
-  之后只查两个数是否出现，颠倒 `2/11 → 9/11` 仍能 PASS。现在指定数字题校验对应关系。
-- **误判**：正确拒答被扫成编造，一次因为模型点名了术语（`affinity`/`RSC`），
-  一次因为模型把问题复述了一遍（「你问的是上证指数收盘多少点」）。
-  拒答的边界声明不再跳过后续禁词检查。
-
-时间题固定以 **2026-11-23** 为基准，在独立的临时 SQLite 中装载公开固定记录；
-日常问答仍按当天日期查询自己的数据。运行 `python evals/evaluate.py` 会重新生成报告，
-旧 `evals/report.md` 只保留作历史记录。
-
-**评测规则也是代码，也要被测试。** 假绿比红灯危险：红灯会让人去查，假绿会让人以为已经验证过了。
-
-> 收紧规则后第一轮跑出 **29/32**，而三个失败全是用例自己的问题：
-> 两处把「事实只记在某一个文件里」写死了（其实复盘金句里也记了同一条），
-> 一处把模型复述问题时的「收盘 / 点」判成了编造。
-> 这次改的是用例，不是系统 —— 分不清这两者，就会为了数字好看去改 prompt。
-
----
-
-## 6. 工程化清单
-
-### 已实现
-
-| 项 | 状态 |
-|---|---|
-| 配置外置（pydantic-settings，dev/prod 分离，启动自检） | ✅ |
-| 错误体系（12 类，区分可重试 / 永久 / 空检索 / 工具拒绝） | ✅ |
-| 可观测（trace id 贯穿 agent→tool→LLM，token 计价，价格表缺失抛错） | ✅ |
-| 单元测试（切块 / 融合 / 索引 / 记忆 / 工具 / API / 评测规则 / 并发计费） | ✅ |
-| 增量索引（新增 / 修改 / 删除 / 索引损坏自愈） | ✅ 含回归测试 |
-| FastAPI + SSE 流式（事件序 sources → token… → done） | ✅ |
-| CI（ruff + pytest，从 pyproject 装依赖，不装 torch） | ✅ |
-| 冒烟用例 8 个（事实 / 时间 / 拒答 / 工具） | ✅ |
-| 40 题分层评测 + 分类别指标 | ✅ 规则已收紧，需重新运行；旧 32/32 不代表新版结果 |
-| 历史数据迁移（`学习进度.md` → `study_log`） | ✅ 26 条，跨 5–11 月 |
-| 可公开的演示语料 + 演示学习记录（无需私人 Vault） | ✅ `examples/` |
-
-### 规划中（还没做，别在简历里写成已做）
-
-| 项 | 为什么还没做 |
-|---|---|
-| 按薄弱点出题 | 提示词写好了，但「读 `weak_points` → 生成题 → 判对错」的链路没接通 |
-| 故障注入测试（错 key / 索引缺失 / 断网） | 需要 mock LLM，尚未实现 |
-| Docker | 依赖只有 Python 包，容器化收益低，优先级排在评测后面 |
-| Postgres 后端 | 单用户场景用不上；要换的话 `resolve_sqlite_path` 是唯一分叉点 |
-| rerank | 需要 1GB 模型 + 冷启动，当前瓶颈是语料规模而不是排序精度 |
-
----
-
-## 7. 快速开始
-
-### 方式 A：用演示语料跑（不需要自己的 Obsidian 库）
-
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -e ".[embed,dev]"      # embed 会装 torch / sentence-transformers
-
-cp examples/demo.env .env          # 填自己的 DEEPSEEK_API_KEY
-
-python -m study_agent.cli index                       # 5 篇示例 → 26 chunks
+python -m study_agent.cli index
 python -m study_agent.cli search "两路召回重合率太高，融合为什么没效果"
-python -m study_agent.cli seed-demo                   # 灌演示学习记录（日期相对今天）
+```
+
+`search` 只执行本地检索，不需要 LLM API key。要使用问答功能，请在 `.env` 中将 `DEEPSEEK_API_KEY` 替换为有效密钥，然后运行：
+
+```powershell
+python -m study_agent.cli seed-demo
 python -m study_agent.cli ask "我上周学了什么"
 ```
 
-`search` 只跑检索、不调 LLM，**不需要 API key**：
-一个只能「信我」的 demo 等于没有 demo，所以这条路故意做成了可独立验证的。
-
-### 方式 B：接自己的笔记库
+### macOS / Linux
 
 ```bash
-cp .env.example .env
-# 改 VAULT_PATH 指向你的 Obsidian 库，填 DEEPSEEK_API_KEY
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[embed,dev]"
+cp examples/demo.env .env
 
 python -m study_agent.cli index
-python -m study_agent.cli import-progress    # 可选：把已有进度表导入 study_log
-python -m study_agent.cli chat
+python -m study_agent.cli search "两路召回重合率太高，融合为什么没效果"
 ```
 
-### 命令与接口
+在 `.env` 中设置有效的 `DEEPSEEK_API_KEY` 后，可运行 `seed-demo` 和 `ask` 使用问答功能。
+
+### 使用自己的笔记库
+
+在 `.env` 中将 `VAULT_PATH` 设置为 Obsidian 库目录，再按需设置 `DEEPSEEK_API_KEY`。然后运行：
 
 ```bash
-python -m study_agent.cli index [--force]     # 建索引 / 增量更新
-python -m study_agent.cli search "查询词"      # 只检索，无需 key
-python -m study_agent.cli ask "问题"
-python -m study_agent.cli chat                # 多轮
-python -m study_agent.cli stats               # 索引构成
-python -m study_agent.cli seed-demo           # 演示学习记录
-python -m study_agent.cli import-progress     # 迁移历史表格
-
-uvicorn study_agent.api.app:app --port 8000
-# 交互文档 http://127.0.0.1:8000/docs
-# 流式 POST /ask/stream
+study-agent index
+study-agent chat
 ```
 
----
-
-## 8. 验证
+如果已有学习进度 Markdown 表格，可先预览导入结果，再写入本地数据库：
 
 ```bash
-pytest -q                      # 单元测试，不加载模型、不联网
-python evals/smoke.py          # 8 个端到端用例（需 API key）
-python evals/evaluate.py       # 40 题分层评测 → evals/report.md（固定基准日，需要私有笔记索引和 API key）
-python evals/http_check.py     # 实测流式首字时间（需先起服务）
+study-agent import-progress --dry-run
+study-agent import-progress
 ```
 
-CI 每次 push 会跑 ruff + 单元测试。**CI 不跑 evals**：它需要真 API key、花钱、
-且模型输出有随机性，塞进 CI 只会变成「允许失败」，也就等于没设。
-分工是「CI 保证代码没坏，evals 保证效果没退」。
+## 命令行
 
----
-
-## 9. 已知限制
-
-> 这一节随开发更新，每条都要能在面试里讲清。
-
-- 语料只有 25 篇 / 112 KB，规模不足以验证检索在万级 chunk 下的表现；现在的暴力检索到 10 万 chunk 就该换
-- `evals/evaluate.py` 的 40 题是对着我自己的笔记库写的，换成 `examples/demo_vault` 会大面积失败 ——
-  它验证的是「这套系统在真实语料上的效果」，不是一个通用基准
-- 流式接口不调工具。需要写操作（记进度、查档案）的问题必须走 `/ask` —— 两条路径行为不同是有意的
-- 旧 40 题的 32/32 是收紧规则前的**历史检查结果**，题目与语料同源，不代表泛化能力；推理型 8 题未自动判分
-- 「理解度」是自评数据，主观，不能当客观指标
-- 引用锚点用叶子标题：Obsidian 不认 `A > B` 层级路径，同名标题会跳到第一篇
-- 单次问答 ¥0.01 量级，长答案会到 ¥0.02；压成本的旋钮是 `top_k` 和答案长度
-- 摘要压缩按「消息条数」触发，不是精确 token 预算，是个近似
-
----
-
-## 10. 与另外两个项目的关系
-
-| 项目 | 关系 |
+| 命令 | 说明 |
 |---|---|
-| `RAG-learning` | 检索层（混合召回、评测方法、阈值校准）直接复用；本项目去掉了它的 ChromaDB 和 rerank |
-| `agent_loop` | 工具注册与调度的设计来源；本项目用 LangGraph 编排做对照 |
-| **study-agent**（本仓库） | 把前两者的能力组成一个自己每天在用的产品 |
+| `study-agent index [--force]` | 创建或更新笔记索引 |
+| `study-agent search "问题"` | 检索笔记，不调用 LLM |
+| `study-agent ask "问题"` | 单次问答 |
+| `study-agent chat` | 多轮对话 |
+| `study-agent stats` | 查看索引统计 |
+| `study-agent seed-demo` | 写入公开示例学习记录 |
+| `study-agent import-progress` | 导入学习进度 Markdown 表格 |
+
+## HTTP API
+
+启动服务：
+
+```bash
+uvicorn study_agent.api.app:app --host 127.0.0.1 --port 8000
+```
+
+交互式 API 文档：`http://127.0.0.1:8000/docs`
+
+| 路由 | 说明 |
+|---|---|
+| `GET /healthz` | 服务健康状态 |
+| `POST /ask` | 完整 Agent 问答，可调用学习记录工具 |
+| `POST /ask/stream` | SSE 流式笔记问答，不调用工具 |
+| `GET /sessions/{session_id}` | 查询会话消息和累计费用 |
+
+## 配置
+
+配置通过环境变量或项目根目录下的 `.env` 文件提供。常用项：
+
+| 变量 | 说明 |
+|---|---|
+| `VAULT_PATH` | Obsidian 库路径 |
+| `DEEPSEEK_API_KEY` | 模型服务 API key；变量名保留用于兼容配置 |
+| `LLM_BASE_URL` | OpenAI-compatible API 地址 |
+| `LLM_MODEL` | 模型名称 |
+| `EMBED_MODEL` | Sentence Transformers 模型名称 |
+| `INDEX_DIR` | 本地索引目录 |
+| `DATABASE_URL` | SQLite 数据库地址 |
+| `MIN_SIMILARITY` | 低于此语义相似度时拒绝回答 |
+
+完整配置示例见 [.env.example](.env.example) 和 [examples/demo.env](examples/demo.env)。
+
+## 隐私
+
+笔记索引、会话和学习记录保存在本地。使用 LLM 问答时，用户问题、选中的笔记片段及必要的会话上下文会发送到 `.env` 配置的模型服务。纯 `search` 检索不调用模型服务。使用前请确认模型服务的数据处理政策适合你的笔记内容。
+
+## 测试与评测
+
+运行本地测试和静态检查：
+
+```bash
+pytest -q
+ruff check src tests evals
+```
+
+测试使用 mock，不需要下载 embedding 模型或调用外部 API。GitHub Actions 在 push 和 pull request 时运行导入检查、Ruff 和 pytest。
+
+`evals/` 包含端到端冒烟测试和 40 道分层评测。40 题针对开发者自己的笔记库编写，需要该笔记库的索引和有效 API key；时间题使用固定日期及独立的临时 SQLite 数据库。旧版报告中的 `32/32` 使用了已调整的判定规则，属于历史结果，不代表当前版本的评测表现。推理题需要人工检查，规则检查结果也不等同于准确率。
+
+## 已知限制
+
+- 面向单用户和个人笔记库，尚未提供用户认证或多用户数据隔离。
+- NumPy 向量检索使用暴力点积，尚未针对大规模语料优化。
+- `/ask/stream` 不调用工具，学习记录的查询和写入需要使用 `/ask`。
+- 薄弱点记录已支持；按薄弱点自动出题和判题尚未实现。
+- 自动评测集与开发笔记同源，不能代表对其他语料的泛化能力。
+- SQLite 是当前支持的数据库；不支持 PostgreSQL。
+
+## 开发
+
+安装开发依赖并运行测试：
+
+```bash
+python -m pip install -e ".[dev]"
+pytest -q
+ruff check src tests evals
+```
+
+运行需要本地 embedding 模型的端到端检查时，安装 `embed` extra，并按 `evals/` 脚本说明配置模型服务。
