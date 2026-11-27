@@ -3,7 +3,7 @@
 分层的意义：调用方不想逐个 except，只要 `except StudyAgentError` 就能兜住；
 但重试逻辑必须能区分「等一会儿可能好」和「再试一百次也一样」。
 """
-
+#from __future__ import annotations 让所有类型注解变成字符串、延迟求值，而不是立即解析，但是不改变执行逻辑
 from __future__ import annotations
 
 
@@ -11,15 +11,15 @@ class StudyAgentError(Exception):
     """本模块所有异常的基类。"""
 
 
-# --- 配置 ---
+# 配置 
 class ConfigError(StudyAgentError):
     """配置缺失或不合法，属于启动期错误，不应该在请求处理中抛出。"""
 
 
-# --- LLM / 外部调用 ---
+# LLM / 外部调用 
 class RetryableError(StudyAgentError):
     """瞬时故障：超时、429 限流、500/502/503/504。稍后重试可能成功。"""
-
+    #500/502/503/504，它们代表服务器端出了问题，而不是你的请求本身有错
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -27,13 +27,13 @@ class RetryableError(StudyAgentError):
 
 class PermanentError(StudyAgentError):
     """永久故障：400/401/403/404、参数不合法。重试只会浪费配额。"""
-
+    #400/401/403/404，它们代表请求本身有问题，而不是服务器端出了问题
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
 
 
-# --- 检索 ---
+# 检索 
 class EmptyRetrievalError(StudyAgentError):
     """召回结果为空，或最高分低于阈值。
 
@@ -54,7 +54,7 @@ class IndexBuildError(StudyAgentError):
     """建索引失败：语料缺失、向量写入失败、索引目录损坏。"""
 
 
-# --- 工具 ---
+# 工具
 class ToolError(StudyAgentError):
     """工具层错误的基类。工具报错要能被回填给模型，而不是直接 500。"""
 
@@ -78,7 +78,7 @@ class ToolRejectedError(ToolError):
     """
 
 
-# --- 循环 / 预算 ---
+# 循环 / 预算
 class MaxTurnsExceededError(StudyAgentError):
     """Agent 循环超限。直接返回一句「抱歉」是坏实践，必须显式抛出。"""
 

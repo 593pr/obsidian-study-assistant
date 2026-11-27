@@ -32,15 +32,18 @@ VECTORS_FILE = "vectors.npy"
 
 
 class VectorStore:
+    #load_existing: 默认启动时从磁盘加载已有索引。设 False 用于"全新构建/清空重建"场景。
     def __init__(self, index_dir: Path, *, load_existing: bool = True) -> None:
         self.dir = Path(index_dir)
         self._chunks: list[Chunk] = []
+        #用 (0, 0) 而不是 (0,) 或空 list，是为了保持"二维矩阵"的语义一致性
         self._vectors = np.zeros((0, 0), dtype=np.float32)
+        #_pos是性能的关键，有了 chunk_id -> 行号 的字典，按 id 定位是 O(1)
         self._pos: dict[str, int] = {}
         if load_existing:
             self.load()
 
-    # --- 读 ---
+    # 读 
     @property
     def size(self) -> int:
         return len(self._chunks)
@@ -81,7 +84,7 @@ class VectorStore:
     def _reindex(self) -> None:
         self._pos = {c.id: i for i, c in enumerate(self._chunks)}
 
-    # --- 写 ---
+    # 全量写入，覆盖旧数据
     def save(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         with (self.dir / CHUNKS_FILE).open("w", encoding="utf-8") as fh:
@@ -89,14 +92,18 @@ class VectorStore:
                 fh.write(json.dumps(asdict(chunk), ensure_ascii=False) + "\n")
         np.save(self.dir / VECTORS_FILE, self._vectors)
 
+    #
     def delete_path(self, path: str) -> int:
         """删除某个文件的全部 chunk。返回删除数量。"""
         keep = [i for i, c in enumerate(self._chunks) if c.path != path]
+        #如果没有删除就提前返回
         if len(keep) == len(self._chunks):
             return 0
+        
         removed = len(self._chunks) - len(keep)
         self._chunks = [self._chunks[i] for i in keep]
         self._vectors = self._vectors[keep] if keep else np.zeros((0, 0), dtype=np.float32)
+        #重建索引，保证 _pos 与 _chunks 同步
         self._reindex()
         return removed
 
@@ -111,6 +118,7 @@ class VectorStore:
         if len(chunks) != vectors.shape[0]:
             raise IndexBuildError(f"chunk 数 {len(chunks)} 与向量数 {vectors.shape[0]} 不一致")
         path = chunks[0].path
+        # 只要有一个 chunk 的 path 不同，就报错。避免误删其他文件的 chunk
         if any(c.path != path for c in chunks):
             raise IndexBuildError("upsert 一次只能处理同一个文件")
         self.delete_path(path)
@@ -120,7 +128,7 @@ class VectorStore:
         )
         self._reindex()
 
-    # --- 查 ---
+    # 查 
     def search(self, query_vec: np.ndarray, top_k: int) -> list[tuple[Chunk, float]]:
         if not self._chunks or self._vectors.size == 0:
             return []

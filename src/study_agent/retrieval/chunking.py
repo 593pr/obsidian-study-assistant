@@ -20,9 +20,9 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
-_SENTENCE_END = "。！？!?\n"
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$") #匹配 Markdown 标题的正则表达式，捕获标题级别和标题文本
+_FENCE_RE = re.compile(r"^\s*(```|~~~)") #匹配 Markdown 代码块的正则表达式，捕获代码块的起始和结束标记
+_SENTENCE_END = "。！？!?\n"  #匹配句子结束的标点符号，包括中文句号、感叹号、问号以及换行符
 NO_HEADING = "(无标题)"
 _MIN_CHUNK_RATIO = 0.5  # 短于 max_chars 一半的尾块并到前一块，避免碎片
 
@@ -64,7 +64,7 @@ class _Section:
     text: str
     line_start: int
 
-
+#由 路径 + 标题 + 序号 做 SHA1 取前 16 位。同一内容永远同一 ID，是实现增量索引（只重切变更部分）的基础。
 def _stable_id(path: str, heading: str, ordinal: int) -> str:
     raw = f"{path}|{heading}|{ordinal}".encode()
     return hashlib.sha1(raw).hexdigest()[:16]
@@ -75,15 +75,18 @@ def split_sections(markdown: str) -> list[_Section]:
 
     代码块内的行一律当正文，不参与标题判定 —— 否则 Python 注释会被当成标题。
     """
+    #每行保留 \n
     lines = markdown.splitlines(keepends=True)
     sections: list[_Section] = []
-
+    #标题层级栈：[(level, title), ...]，level 1~6，title 去掉 # 和首尾空格
     stack: list[tuple[int, str]] = []
     cur_lines: list[str] = []
     cur_line_no = 1
     in_code = False
     saw_heading = False
 
+
+    #把 cur_lines 里攒的原始行，经过"去空 → 判废节 → 拼标题路径"三步，包装成一个 _Section 追加到 sections，然后清空缓冲，为下一节让路。
     def flush() -> None:
         body = "".join(cur_lines).strip()
         if not body:
@@ -101,18 +104,25 @@ def split_sections(markdown: str) -> list[_Section]:
 
     for idx, line in enumerate(lines, start=1):
         if _FENCE_RE.match(line):
+            # 代码块的起止行，切换状态每行保留
             in_code = not in_code
+            # 代码块内的行不参与标题判定，直接攒到 cur_lines
             cur_lines.append(line)
             continue
 
+        # 代码块外的行才参与标题判定
         match = None if in_code else _HEADING_RE.match(line.rstrip("\n"))
         if match:
             flush()
+            # 只要有标题就算「有标题文档」，兜底逻辑就不触发
             saw_heading = True
+            #标题层级 = # 的数量，标题文本 = 去掉 # 和首尾空格的内容
             level = len(match.group(1))
+            #标题层级栈里比当前标题级别高或相等的都 pop 掉，保证栈顶是当前标题的父级
             while stack and stack[-1][0] >= level:
                 stack.pop()
             stack.append((level, match.group(2).strip()))
+            # 记录当前节的起始行号
             cur_line_no = idx
             cur_lines.append(line)  # 标题留给正文：命中标题是强相关信号
         else:

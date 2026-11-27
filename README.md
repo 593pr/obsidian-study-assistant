@@ -1,6 +1,6 @@
 # obsidian学习助手
 
-基于 Obsidian Markdown 笔记的个人学习助手。支持笔记检索与引用、学习记录查询与写入、多轮对话，以及证据不足时拒答。
+基于 Obsidian Markdown 笔记的个人学习助手。支持笔记检索与引用、学习记录查询与写入、按薄弱点出题、多轮对话，以及证据不足时拒答。
 
 ## 功能
 
@@ -9,6 +9,7 @@
 - 根据检索到的笔记回答问题，并返回 Obsidian 引用。
 - 将会话、学习记录和薄弱点保存在本地 SQLite 数据库。
 - 通过工具查询时间范围内的学习记录，或记录新的学习进度。
+- 根据未解决的薄弱点出题；答错后自动记为新的薄弱点。
 - 提供命令行工具和 FastAPI 接口，支持 SSE 流式回答。
 
 ## 架构
@@ -135,6 +136,7 @@ uvicorn study_agent.api.app:app --host 127.0.0.1 --port 8000
 | `LLM_BASE_URL` | OpenAI-compatible API 地址 |
 | `LLM_MODEL` | 模型名称 |
 | `EMBED_MODEL` | Sentence Transformers 模型名称 |
+| `ASSISTANT_DOMAIN` | 助手定位（谁在使用、笔记库主题）；留空为通用学习助手 |
 | `INDEX_DIR` | 本地索引目录 |
 | `DATABASE_URL` | SQLite 数据库地址 |
 | `MIN_SIMILARITY` | 低于此语义相似度时拒绝回答 |
@@ -163,7 +165,7 @@ ruff check src tests evals
 - 面向单用户和个人笔记库，尚未提供用户认证或多用户数据隔离。
 - NumPy 向量检索使用暴力点积，尚未针对大规模语料优化。
 - `/ask/stream` 不调用工具，学习记录的查询和写入需要使用 `/ask`。
-- 薄弱点记录已支持；按薄弱点自动出题和判题尚未实现。
+- 出题和判题由模型在对话中完成，尚未做独立判题器和题库持久化。
 - 自动评测集与开发笔记同源，不能代表对其他语料的泛化能力。
 - SQLite 是当前支持的数据库；不支持 PostgreSQL。
 

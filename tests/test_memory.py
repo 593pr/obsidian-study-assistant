@@ -70,6 +70,20 @@ def test_study_log_is_idempotent(tmp_path) -> None:
     assert len(store.recent_study(7)) == 1
 
 
+def test_update_study_supplements_and_keeps_unspecified_fields(tmp_path) -> None:
+    store = _store(tmp_path)
+    day = date.today().isoformat()
+    store.log_study("rerank", minutes=40, confidence=4, day=day)
+
+    assert store.update_study(day, "rerank", minutes=60) == ["minutes"]
+    entry = store.recent_study(1)[0]
+    assert entry.minutes == 60
+    assert entry.confidence == 4  # 没传的字段不能被清空
+
+    assert store.update_study(day, "rerank") == []
+    assert store.recent_study(1)[0].minutes == 60
+
+
 def test_study_log_dedupes_paraphrase(tmp_path) -> None:
     """换个说法也算同一条：LLM 每次提取的主题措辞会变。
 
@@ -108,6 +122,17 @@ def test_weak_points_aggregate(tmp_path) -> None:
     store.add_weak_point("BM25", "IDF 为什么是 0")  # 重复，被 UNIQUE 挡掉
     store.add_weak_point("MMR", "和 rerank 的区别")
     assert set(store.weak_topics()) == {"BM25", "MMR"}
+
+
+def test_weak_points_returns_question_text_and_respects_limit(tmp_path) -> None:
+    store = _store(tmp_path)
+    store.add_weak_point("BM25", "为什么需要 k1 和 b")
+    store.add_weak_point("MMR", "lambda 怎么选")
+
+    points = store.weak_points()
+    assert [p.topic for p in points] == ["MMR", "BM25"]  # 最近的在前
+    assert points[0].question == "lambda 怎么选"
+    assert len(store.weak_points(limit=1)) == 1
 
 
 def test_session_cost_sums(tmp_path) -> None:

@@ -77,17 +77,27 @@ def cmd_chat(args: argparse.Namespace) -> int:
     if svc.index_size == 0:
         print("索引是空的，先运行：study-agent index", file=sys.stderr)
         return 1
-    session: str | None = args.session
+    asyncio.run(_chat_loop(svc, args.session))
+    return 0
+
+
+async def _chat_loop(svc: StudyAgentService, session: str | None) -> None:
+    """整个多轮对话跑在同一个事件循环里。
+
+    不能每问一次就 `asyncio.run` 一次：`LLMClient` 里的 AsyncOpenAI 客户端
+    会绑定到第一次使用的 loop，并留下 keep-alive 连接。loop 关闭后再复用，
+    第二次提问就会在清理连接时报 `RuntimeError: Event loop is closed`。
+    """
     print(f"索引 {svc.index_size} chunks。输入问题，空行或 Ctrl-C 退出。")
     while True:
         try:
             question = input("\n> ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
-            return 0
+            return
         if not question:
-            return 0
-        ans = asyncio.run(svc.ask(question, session))
+            return
+        ans = await svc.ask(question, session)
         session = ans.session_id
         _print_answer(ans)
 

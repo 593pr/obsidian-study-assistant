@@ -113,3 +113,43 @@ def test_history_returns_messages(client) -> None:
 
 def test_history_404_for_unknown_session(client) -> None:
     assert client.get("/sessions/does-not-exist").status_code == 404
+
+
+def test_stream_reports_failure_before_first_token(tmp_path) -> None:
+    """检索/压缩在吐字前失败时，必须发 error 事件，而不是直接断开连接。"""
+
+    class BrokenService(FakeService):
+        async def ask_stream(self, question: str, session_id: str | None = None):
+            raise RuntimeError("检索不可用")
+            yield  # pragma: no cover - 让这个方法成为 async generator
+
+    with TestClient(create_app(BrokenService(tmp_path))) as c:
+        resp = c.post("/ask/stream", json={"question": "问题"})
+
+    assert resp.status_code == 200
+    assert "event: error" in resp.text
+    assert "检索不可用" in resp.text
+
+
+def test_startup_warms_up_embedding_model(monkeypatch) -> None:
+    """模型不能在第一个真实请求时才加载。"""
+    calls: list[list[str]] = []
+
+    class FakeEmbedder:
+        def encode(self, texts):
+            calls.append(texts)
+            return [[0.0]]
+
+    class Fake:
+        index_size = 1
+        embedder = FakeEmbedder()
+
+    class Factory:
+        @staticmethod
+        def build():
+            return Fake()
+
+    monkeypatch.setattr("study_agent.api.app.StudyAgentService", Factory)
+    with TestClient(create_app()):
+        pass
+    assert calls == [["warmup"]]

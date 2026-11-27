@@ -22,9 +22,11 @@ from ..tools.base import ToolRegistry
 
 logger = get_logger("agent")
 
+#匹配一个或多个非 ] 字符，即 [[ 和 ]] 之间的全部内容，且内部不能出现 ]。
 _REF_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
-
+#先定义“整个循环里都要共享的数据”长什么样
+#用TypedDict是因为LangGraph 的状态必须是 dict 形态，它按 key 做合并。这是个框架约束，不是偏好
 class AgentState(TypedDict, total=False):
     messages: list[dict]
     turns: int
@@ -32,7 +34,7 @@ class AgentState(TypedDict, total=False):
     tools_used: list[str]
     answer: str
 
-
+#遍历 messages，收集所有工具输出里的引用，去重保序。
 def _collect_sources(state: AgentState, known_stems: set[str] | None = None) -> list[str]:
     """从工具返回内容里收集引用，去重保序。
 
@@ -50,6 +52,8 @@ def _collect_sources(state: AgentState, known_stems: set[str] | None = None) -> 
             continue
         for ref in _REF_RE.findall(msg.get("content") or ""):
             stem = ref.split("#")[0].strip()
+
+            #去除掉笔记里的示例引用，避免用户看到点不开的链接
             if known_stems is not None and stem not in known_stems:
                 continue
             seen.setdefault(f"[[{ref}]]", None)
@@ -62,6 +66,7 @@ def build_graph(llm: LLMClient, registry: ToolRegistry, max_turns: int = 6):
         if turns >= max_turns:
             raise MaxTurnsExceededError(max_turns)
 
+        #调用LLM，把四个工具的 schema 传给它，让模型自己决定要不要调工具。
         result = await llm.chat(state["messages"], tools=registry.schemas())
         message: dict = {"role": "assistant", "content": result.content}
         if result.tool_calls:
@@ -73,6 +78,7 @@ def build_graph(llm: LLMClient, registry: ToolRegistry, max_turns: int = 6):
                 }
                 for tc in result.tool_calls
             ]
+        #返回的是完整的message列表，不是要增加的新量
         return {"messages": [*state["messages"], message], "turns": turns + 1}
 
     async def tools_node(state: AgentState) -> dict:

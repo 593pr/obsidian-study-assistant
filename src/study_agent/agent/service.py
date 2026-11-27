@@ -25,13 +25,14 @@ from ..retrieval.store import VectorStore
 from ..tools.base import ToolRegistry
 from ..tools.builtin import build_registry
 from .graph import run_agent
-from .prompts import STREAM_CONTEXT_TEMPLATE, SYSTEM_PROMPT
+from .prompts import STREAM_CONTEXT_TEMPLATE, build_system_prompt
 
 logger = get_logger("service")
 
-
+#定义一次问答的全部返回数据结构，方便 CLI 和 HTTP 统一返回。
 @dataclass(slots=True)
 class Answer:
+    #只有 text 是必须的，其他都由默认值
     text: str
     sources: list[str] = field(default_factory=list)
     session_id: str = ""
@@ -48,6 +49,7 @@ class StudyAgentService:
     def __init__(self, settings: Settings, *, reference_day: date | None = None) -> None:
         self.settings = settings
         self._reference_day = reference_day
+        #先检查配置是否合法，再创建目录
         settings.validate_ready()
         settings.ensure_dirs()
         setup_logging(settings.log_path)
@@ -57,7 +59,10 @@ class StudyAgentService:
         self.embedder = Embedder(settings.embed_model)
         self.retriever = HybridRetriever.build(settings, self.index, self.embedder)
         self.llm = LLMClient(settings)
-        # 索引里真实存在的文件名，用来过滤「正文里写着 [[示例]] 」这种假引用
+
+        #索引里真实存在的文件名，用来过滤「正文里写着 [[示例]] 」这种假引用
+        #但这个集合在服务启动后就不再更新了。 如果用户在服务运行期间新增了笔记并重建索引（在另一个进程跑 study-agent index），
+        #新笔记的引用会因为“不在 stems 里”而被当成假引用过滤掉。用户看到的现象是：答案里提到了新笔记，但来源列表里没有它。
         self._note_stems = {PurePosixPath(p).stem for p in self.index.paths}
         self.registry: ToolRegistry = build_registry(
             self.retriever, self.store, reference_day=reference_day
@@ -65,23 +70,26 @@ class StudyAgentService:
         self.context = ContextBuilder(
             self.store,
             self.llm,
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=build_system_prompt(settings.assistant_domain),
             max_turns=settings.max_turns,
             trigger_turns=settings.summary_trigger_turns,
         )
 
     @classmethod
+    #一个便携构造器（不穿配置就默认）
     def build(
         cls, settings: Settings | None = None, *, reference_day: date | None = None
     ) -> StudyAgentService:
         return cls(settings or Settings(), reference_day=reference_day)
 
     @property
+    #作为“服务是否真的准备好了”的指标
     def index_size(self) -> int:
         return self.index.size
 
+
     def _time_hint(self) -> str:
-        """把「今天」告诉模型。
+        """把「今天」告诉模型。作为一条额外系统消息注入每轮的对话中
 
         没有这一行，模型算「上周」只能靠自己的猜测 —— 而它并不知道今天是哪天，
         于是会传 `days=7` 这种「差不多」的参数。相对时间必须由系统提供基准日，
@@ -96,6 +104,12 @@ class StudyAgentService:
             "「上周」指上一个自然周的周一到周日。"
         )
 
+    #校验问题非空。
+    #开一个新的 trace id。
+    #开始计时。
+    #取/建会话，先把用户问题写进库。
+    #创建一个成本计量器，用 capture() 把它挂到 ContextVar 上。
+    #在计量范围内：构建上下文 → 跑 agent → 取出结果。
     async def ask(self, question: str, session_id: str | None = None) -> Answer:
         question = (question or "").strip()
         if not question:
@@ -104,12 +118,14 @@ class StudyAgentService:
         new_trace()
         t0 = time.perf_counter()
         sid = self.store.get_or_create_session(session_id)
+        #用户问题的落库在LLM调用之前，不管调用成没成功都已经存进历史了
         self.store.add_message(sid, "user", question)
 
         meter = RequestCost()
         limit_hit = False
         tools_used: list[str] = []
         with meter.capture():
+            #context.build里面也可能会调用llm进行压缩，所以要capture
             ctx = await self.context.build(sid, extra_system=self._time_hint())
             try:
                 state = await run_agent(
@@ -130,12 +146,16 @@ class StudyAgentService:
                     f"我在 {exc.max_turns} 轮内没有查完这个问题。"
                     "可以试着把问题拆小一点，或者直接问某个具体概念。"
                 )
+                #来源直接判空，避免误导，但是前面几轮检索的成果就丢失了
                 sources = []
                 turns = exc.max_turns
                 limit_hit = True
 
+        #只持久化用户问题和最终回答
+
         latency = int((time.perf_counter() - t0) * 1000)
         cost = meter.cny
+        #把这些数据写进库
         self.store.add_message(sid, "assistant", text, latency_ms=latency, cost=cost)
 
         return Answer(
@@ -174,6 +194,7 @@ class StudyAgentService:
         self.store.add_message(sid, "user", question)
 
         # --- 检索（同步，几十毫秒；失败也不调 LLM）---
+        #零成本拒答
         try:
             hits = self.retriever.search(question, top_k=self.settings.top_k_final)
         except EmptyRetrievalError as exc:
@@ -194,6 +215,7 @@ class StudyAgentService:
 
         sources = [h.ref for h in hits]
         context = "\n\n---\n\n".join(self._format_hit(h) for h in hits)
+        #yield sources在上下文构建之前，这样可以提前把信息返回给前端进行渲染
         yield {"type": "sources", "sources": sources, "session_id": sid}
 
         meter = RequestCost()
@@ -223,6 +245,7 @@ class StudyAgentService:
             logger.error("stream.failed", exc_info=True)
             yield {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
 
+        #把已收到的token拼成完整文字，即使中途出错也照样落库
         text = "".join(parts)
         latency = int((time.perf_counter() - t0) * 1000)
         cost = meter.cny
@@ -236,6 +259,7 @@ class StudyAgentService:
             "session_cost_cny": self.store.session_cost(sid),
         }
 
+    #把一个检索结果格式化成：“引用+相似度+正文”
     @staticmethod
     def _format_hit(hit: Retrieved) -> str:
         return f"{hit.ref}（相似度 {hit.vec_score:.2f}）\n{hit.chunk.text.strip()}"

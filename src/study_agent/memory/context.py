@@ -36,8 +36,11 @@ SUMMARY_PROMPT = """把下面的学习对话压缩成一段摘要，供后续对
 @dataclass(slots=True)
 class BuiltContext:
     messages: list[dict]
+    #当前摘要
     summary: str
+    #最近保留的对话轮数，超过 trigger_turns 时会触发压缩
     recent_turns: int
+    #是否已压缩
     compressed: bool
 
 
@@ -57,6 +60,7 @@ class ContextBuilder:
         self.max_turns = max_turns
         self.trigger_turns = max(trigger_turns, max_turns + 1)
 
+    #组装上下文，先尝试压缩，再拉取最近的对话，然后把[系统提示 + 摘要 + 最近对话]组装成 messages
     async def build(self, session_id: str, extra_system: str = "") -> BuiltContext:
         compressed = await self.maybe_compress(session_id)
         summary, upto = self.store.get_summary(session_id)
@@ -79,11 +83,13 @@ class ContextBuilder:
             compressed=compressed,
         )
 
+    #判断是否需要压缩的函数
     async def maybe_compress(self, session_id: str) -> bool:
         """未压缩消息超过 trigger_turns 时，把最老的部分压成摘要。"""
         if self.llm is None:
             return False
         summary, upto = self.store.get_summary(session_id)
+        #取出还没被压缩的消息
         pending = self.store.get_messages(session_id, after_id=upto)
         if len(pending) <= self.trigger_turns:
             return False
@@ -103,11 +109,14 @@ class ContextBuilder:
         )
         return True
 
+    #真正的摘要：把待压缩的消息整理成一段[对话记录]，再用 LLM 压缩成摘要
     async def _summarize(self, previous: str, messages: list[Message]) -> str:
         lines = []
         for m in messages:
+            #只保留用户和助手的消息，丢掉工具调用、系统提示等
             if m.role not in {"user", "assistant"}:
                 continue
+            #每条消息把换行替换成空格，截断到 300 字以内
             text = (m.content or "").strip().replace("\n", " ")
             if not text:
                 continue

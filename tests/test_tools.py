@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date, timedelta
 
 import pytest
@@ -102,6 +103,48 @@ async def test_long_result_truncated(tmp_path) -> None:
     assert len(msg) < MAX_RESULT_CHARS + 200
 
 
+async def test_internal_typeerror_is_not_reported_as_param_error(tmp_path) -> None:
+    """handler 内部抛的 TypeError 是代码 bug，不能骗模型去改参数。"""
+    reg = _reg(tmp_path)
+
+    async def buggy() -> str:
+        raise TypeError("内部 bug")
+
+    reg.register(
+        name="buggy",
+        description="d",
+        parameters={"type": "object", "properties": {}, "required": []},
+        handler=buggy,
+    )
+    msg = await reg.execute("buggy", "{}")
+    assert "工具内部错误" in msg
+    assert "参数不匹配" not in msg
+
+
+async def test_failed_tool_call_is_logged_with_ok_false(tmp_path) -> None:
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    log = logging.getLogger("study_agent.tools")
+    handler = Capture()
+    old_level = log.level
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        reg = _reg(tmp_path)
+        await reg.execute("search_notes", '{"q": "rerank"}')  # 参数名错 → 失败
+        await reg.execute("search_notes", '{"query": "rerank"}')  # 成功
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(old_level)
+
+    calls = [r for r in records if r.getMessage() == "tool.call"]
+    assert [r.fields["ok"] for r in calls] == [False, True]
+
+
 # --- search_notes ---
 async def test_search_notes_formats_reference(tmp_path) -> None:
     reg = _reg(tmp_path, hits=[_hit("rerank 不新增候选")])
@@ -149,6 +192,24 @@ async def test_log_progress_writes_and_is_idempotent(tmp_path) -> None:
     second = await reg.execute("log_progress", '{"topic": "rerank"}')
     assert "已经记过" in second
     assert len(store.recent_study(7)) == 1
+
+
+async def test_log_progress_can_supplement_minutes_later(tmp_path) -> None:
+    """重复调用的承诺必须兑现：先记主题，之后补时长/自评要真的写进去。"""
+    store = MemoryStore(f"sqlite:///{tmp_path / 't.db'}")
+    reg = build_registry(FakeRetriever(), store)
+
+    first = await reg.execute("log_progress", '{"topic": "rerank"}')
+    assert "已记录" in first
+
+    second = await reg.execute(
+        "log_progress", '{"topic": "rerank", "minutes": 30, "confidence": 3}'
+    )
+    assert "已补充" in second
+    assert len(store.recent_study(1)) == 1
+    entry = store.recent_study(1)[0]
+    assert entry.minutes == 30
+    assert entry.confidence == 3
 
 
 async def test_log_progress_rejects_bad_minutes(tmp_path) -> None:
@@ -249,10 +310,29 @@ async def test_list_progress_rejects_reversed_range(tmp_path) -> None:
 
 
 # --- schema ---
+async def test_list_weak_points_returns_recent_first_and_respects_limit(tmp_path) -> None:
+    store = MemoryStore(f"sqlite:///{tmp_path / 't.db'}")
+    reg = build_registry(FakeRetriever(), store)
+
+    assert "还没有记录薄弱点" in await reg.execute("list_weak_points", "{}")
+
+    store.add_weak_point("BM25", "为什么需要 k1 和 b")
+    store.add_weak_point("MMR", "lambda 怎么选")
+    msg = await reg.execute("list_weak_points", '{"limit": 1}')
+    assert "MMR" in msg
+    assert "BM25" not in msg  # limit=1 只返回最近的一条
+
+
 def test_all_schemas_are_valid_tool_definitions(tmp_path) -> None:
     reg = _reg(tmp_path)
     names = {s["function"]["name"] for s in reg.schemas()}
-    assert names == {"search_notes", "log_progress", "list_progress", "record_weak_point"}
+    assert names == {
+        "search_notes",
+        "log_progress",
+        "list_progress",
+        "list_weak_points",
+        "record_weak_point",
+    }
     for schema in reg.schemas():
         assert schema["type"] == "function"
         assert schema["function"]["parameters"]["type"] == "object"

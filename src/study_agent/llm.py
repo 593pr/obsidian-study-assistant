@@ -59,7 +59,8 @@ def _translate(exc: Exception) -> Exception:
         import openai
     except ImportError:  # pragma: no cover - 只在缺依赖时触发
         return exc
-
+    
+    #openai SDK有继承关系，所以顺序是需要注意的，不然会导致错误错判（先判子类再判父类）
     if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError)):
         return RetryableError(f"连接失败或超时：{exc}")
     if isinstance(exc, openai.RateLimitError):
@@ -71,6 +72,8 @@ def _translate(exc: Exception) -> Exception:
         if code >= 500:
             return RetryableError(f"服务端错误 {code}：{exc}", status_code=code)
         return PermanentError(f"请求被拒绝 {code}：{exc}", status_code=code)
+
+    #如果没有翻译到的异常直接原样返回
     return exc
 
 
@@ -122,6 +125,7 @@ class LLMClient:
             )
         return self._client
 
+    #日志和计量放在 chat() 而非 _chat()。因为 _chat() 可能重试多次，若在其中记日志/计量会重复计数。放在外层，只对最终成功的结果计一次。
     async def chat(
         self,
         messages: Messages,
@@ -130,9 +134,12 @@ class LLMClient:
         tool_choice: str = "auto",
     ) -> LLMResult:
         result = await self._chat(messages, tools, temperature, tool_choice)
+
+        #两层计量并存：实例级看“这个 client 花了多少”，请求级看“这次请求花了多少”。
         self.total_cost += result.cost
         self.total_calls += 1
         record_request_cost(result.cost)
+
         fields = {
             "model": self.settings.llm_model,
             "ms": result.latency_ms,
@@ -144,6 +151,7 @@ class LLMClient:
         return result
 
     @async_retry(max_attempts=3)
+    #调 API、重试、异常翻译、解析，不计总成本、不写日志
     async def _chat(
         self,
         messages: Messages,
@@ -190,6 +198,7 @@ class LLMClient:
         temperature: float = 0.2,
     ) -> AsyncIterator[str]:
         """只用于最终回答（无工具）。逐块 yield 文本增量。"""
+        #usage_holder 是流式场景的关键：usage 数据要等流结束时才由最后一个 chunk 携带，所以用一个可变字典在协程间传递，流循环里往里写，循环后读
         stream, usage_holder = await self._open_stream(messages, temperature)
 
         total_out = 0
@@ -199,6 +208,7 @@ class LLMClient:
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
+            #delta.content 是本次新增的文本片段（增量，不是累积）
             piece = getattr(delta, "content", None)
             if piece:
                 total_out += len(piece)

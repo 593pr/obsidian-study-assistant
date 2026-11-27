@@ -37,7 +37,8 @@ def new_trace() -> str:
 def get_trace_id() -> str:
     return _tid.get()
 
-
+#目前没有使用，可以考虑后续接入OpenTelemetry
+#OpenTelemetry（常缩写为 OTel）是一个开源、供应商中立的可观测性框架和工具包，核心目标是统一遥测数据（链路、指标、日志）的生成、采集和导出方式，让你在切换后端监控工具时无需修改业务代码。
 def bind_trace(tid: str) -> contextvars.Token:
     return _tid.set(tid)
 
@@ -55,7 +56,8 @@ class JsonFormatter(logging.Formatter):
             "tid": _tid.get(),
             "event": record.getMessage(),
         }
-        # 上限保护：字段名拼错时会静默丢字段，所以单元测试里断言了关键字段是否存在
+        #上限保护：字段名拼错时会静默丢字段，所以单元测试里断言了关键字段是否存在
+        #调用方可以通过 logger.info("msg", extra={"fields": {...}}) 传入自定义业务字段
         entry.update(getattr(record, "fields", {}))
         if record.exc_info:
             entry["exc"] = self.formatException(record.exc_info).replace("\n", " | ")
@@ -67,12 +69,17 @@ def setup_logging(path: str | Path, level: int = logging.INFO) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     lg = logging.getLogger("study_agent")
     lg.setLevel(level)
+    #阻止日志向父 logger 传播
     lg.propagate = False
+
     if lg.handlers:
         return
     handler = logging.FileHandler(path, encoding="utf-8")
     handler.setFormatter(JsonFormatter())
     lg.addHandler(handler)
+
+    #控制台handler，方便开发调试
+    #StreamHandler默认输出到 sys.stderr
     console = logging.StreamHandler()
     console.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
     lg.addHandler(console)
@@ -124,6 +131,7 @@ class RequestCost:
         token = _request_cost.set(self)
         try:
             yield
+        #无论正常结束还是异常，都把 ContextVar 恢复到设置前的值
         finally:
             _request_cost.reset(token)
 

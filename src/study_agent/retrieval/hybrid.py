@@ -38,13 +38,14 @@ class Retrieved:
     bm25_score: float
 
     @property
+    #  Obsidian 可跳转引用
     def ref(self) -> str:
         return self.chunk.ref
 
 
 def _tokenize(text: str) -> list[str]:
     import jieba
-
+    #text.lower() 先把英文统一成小写
     return [w for w in jieba.lcut(text.lower()) if w and w not in _PUNCT]
 
 
@@ -56,6 +57,7 @@ def _minmax(scores: dict[str, float]) -> dict[str, float]:
     if hi - lo < 1e-9:
         # 全部同分：归一化没有信息量，一律给 1.0 让另一路决定排序
         return {k: 1.0 for k in scores}
+    # 归一化到 [0, 1]，方便两路分数融合
     return {k: (v - lo) / (hi - lo) for k, v in scores.items()}
 
 
@@ -66,6 +68,7 @@ class HybridRetriever:
         embedder: Embedder,
         *,
         min_similarity: float = 0.55,
+        # 语义分数权重，0.0=纯 BM25，1.0=纯语义
         semantic_weight: float = 0.6,
         recall_k: int = 20,
     ) -> None:
@@ -81,6 +84,7 @@ class HybridRetriever:
     def semantic_weight(self) -> float:
         return self._semantic_weight
 
+    #semantic_weight 被写成了一个「属性」+「setter」，是为了在赋值时立刻检查范围，非法值马上报错，而不是等算出一个奇怪的总分
     @semantic_weight.setter
     def semantic_weight(self, value: float) -> None:
         if not 0.0 <= value <= 1.0:
@@ -89,6 +93,7 @@ class HybridRetriever:
 
     def _ensure_bm25(self) -> None:
         """BM25 索引按需构建。存储大小变了就重建 —— 比追踪每次增删简单且不会漏。"""
+        #判断的依据是段落的数量，而不是内容，如果一增一减那么BM25就是旧的
         if self._bm25 is not None and self._bm25_size == self.store.size:
             return
         from rank_bm25 import BM25Okapi
@@ -110,9 +115,10 @@ class HybridRetriever:
         if self.store.size == 0:
             raise EmptyRetrievalError(query)
 
+        # 召回深度固定为 recall_k，top_k 只控制返回条数
         k = self.recall_k
 
-        # --- 语义路 ---
+        # 语义路 
         qvec = self.embedder.encode([query])[0]
         vec_hits = self.store.search(qvec, k)
         if not vec_hits:
@@ -125,21 +131,24 @@ class HybridRetriever:
             # 这里直接返回空，而不是把弱相关内容丢给 LLM 让它自由发挥。
             raise EmptyRetrievalError(query, best_score=best_vec)
 
-        # --- 关键词路 ---
+        # 关键词路，BM25粗选
         self._ensure_bm25()
         bm25_scores: dict[str, float] = {}
         if self._bm25 is not None:
             tokens = _tokenize(query)
             if tokens:
                 raw = self._bm25.get_scores(tokens)
+                #argsort全量排序
                 order = np.argsort(-raw)[:k]
                 bm25_scores = {
                     self.store.all_chunks[int(i)].id: float(raw[int(i)])
                     for i in order
+                    # 只保留分数大于 0 的 chunk，避免无关内容干扰融合排序
                     if raw[int(i)] > 0
                 }
 
-        # --- 融合 ---
+        # 融合
+        # cand_ids先把两路的候选 ID 合并，保证不漏掉任何一个（取并集）
         cand_ids = set(vec_scores) | set(bm25_scores)
         by_id = {c.id: c for c, _ in vec_hits}
         for cid in bm25_scores:
@@ -170,12 +179,15 @@ class HybridRetriever:
             "retrieval.search",
             extra={"fields": {
                 "q": query[:40], "cands": len(merged),
+                # 语义分数最高的那个 chunk 的原始分数，没归一化
                 "best_vec": round(best_vec, 4),
+                # 融合分最高的那个 chunk 的融合分数，归一化到 [0, 1]
                 "best_fused": round(merged[0].score, 4) if merged else 0.0,
             }},
         )
         return merged
-
+    
+    # 把配置文件里的阈值和召回深度传给检索器。
     @staticmethod
     def build(settings, store: VectorStore, embedder: Embedder) -> HybridRetriever:
         return HybridRetriever(

@@ -20,10 +20,11 @@ from .base import ToolRegistry
 
 logger = get_logger("tools.builtin")
 
+#单次学习时长最高12小时，超过就不合理了。自评分数 1-5。
 MAX_MINUTES = 720
 MIN_CONFIDENCE, MAX_CONFIDENCE = 1, 5
 
-
+#拒绝相对时间，必须是绝对日期，YYYY-MM-DD。否则模型会猜错，导致查不到数据。
 def _parse_day(value: str, field: str, today: date) -> date:
     """解析 ISO 日期，失败时回一句能让模型自纠的话。
 
@@ -36,16 +37,18 @@ def _parse_day(value: str, field: str, today: date) -> date:
     except ValueError as exc:
         raise ToolRejectedError(
             f"{field} 需要 YYYY-MM-DD 的绝对日期，收到「{value}」。"
+            #让模型自己换算相对时间，别让它猜
             f"今天是 {today.isoformat()}，请先换算成具体日期再调用。",
             tool="list_progress",
         ) from exc
 
 
-
+#每次调用 build_registry() 都会新建一个工具注册表，绑定当前的 retriever 和 store，这样不同实例就不会互相干扰。
 def build_registry(retriever, store: MemoryStore, *, reference_day: date | None = None) -> ToolRegistry:
     reg = ToolRegistry()
 
     # --- 1. 查笔记 ---
+    #校验 query 非空 → 把 top_k 夹到 1–8 → 调检索器 → 把结果拼成带引用和相似度的文本块。
     async def search_notes(query: str, top_k: int = 5) -> str:
         if not query.strip():
             raise ToolRejectedError("query 不能为空", tool="search_notes")
@@ -61,6 +64,7 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         blocks = []
         for hit in hits:
             text = hit.chunk.text.strip()
+            #这里只显示语义相似度vec_score
             blocks.append(f"{hit.ref}（相似度 {hit.vec_score:.2f}）\n{text}")
         return "\n\n---\n\n".join(blocks)
 
@@ -89,6 +93,7 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
     )
 
     # --- 2. 记录进度（有副作用）---
+    #四道校验——topic 非空、topic ≤ 60 字、minutes 在 1–720、confidence 在 1–5。
     async def log_progress(
         topic: str,
         detail: str = "",
@@ -109,11 +114,25 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
                     f"confidence 必须是 {MIN_CONFIDENCE}-{MAX_CONFIDENCE} 的整数", tool="log_progress"
                 )
 
+        # 统一算出实际写入的日期，补充记录时要用同一个 day 定位
+        day = (reference_day or date.today()).isoformat()
         outcome = store.log_study(
-            topic, detail=detail or "", minutes=minutes, confidence=confidence,
-            day=reference_day.isoformat() if reference_day else None,
+            topic, detail=detail or "", minutes=minutes, confidence=confidence, day=day,
         )
         if not outcome.created:
+            changed = store.update_study(
+                day, outcome.existing_topic, minutes=minutes, confidence=confidence
+            )
+            if changed:
+                parts = []
+                if "minutes" in changed and minutes is not None:
+                    parts.append(f"{minutes} 分钟")
+                if "confidence" in changed and confidence is not None:
+                    parts.append(f"自评 {confidence}/5")
+                return (
+                    f"今天已经记过「{outcome.existing_topic}」，已补充："
+                    + "、".join(parts) + "。"
+                )
             return (
                 f"今天已经记过「{outcome.existing_topic}」了，没有重复写入。"
                 "要补时长或自评的话直接说。"
@@ -129,7 +148,7 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         name="log_progress",
         description=(
             "记录用户今天的学习进度。只在用户明确表达「今天学了 X」「帮我记一下」时调用。"
-            "同一天同一主题只记一次，重复调用不会写第二条。"
+            "同一天同一主题只记一次，重复调用不会写第二条；再次调用时可以补充或修正时长、自评。"
             "不要因为用户随口提到某个概念就自动记录。"
         ),
         parameters={
@@ -172,6 +191,7 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         """
         today = reference_day or date.today()
 
+        #只给其中一个都可以进入查询
         if start_date or end_date:
             start = _parse_day(start_date, "start_date", today) if start_date else None
             end = _parse_day(end_date, "end_date", today) if end_date else None
@@ -186,12 +206,15 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
                     "区间反了",
                     tool="list_progress",
                 )
+            
+        #days 在日期路径下完全不校验，也不使用。
         else:
             if not isinstance(days, int) or not 1 <= days <= 90:
                 raise ToolRejectedError("days 必须是 1-90 的整数", tool="list_progress")
             end = today
             start = end - timedelta(days=days - 1)
 
+        #查数据库，返回 Markdown 列表。没有记录就告诉模型「没学东西」。
         entries = store.study_between(start.isoformat(), end.isoformat())
         span = start.isoformat() if start == end else f"{start.isoformat()} ~ {end.isoformat()}"
         if not entries:
@@ -233,7 +256,41 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         handler=list_progress,
     )
 
-    # --- 4. 记薄弱点 ---
+    # --- 4. 查薄弱点 ---
+    async def list_weak_points(limit: int = 5) -> str:
+        n = max(1, min(int(limit or 5), 20))
+        points = store.weak_points(n)
+        if not points:
+            return "还没有记录薄弱点。可以先问用户想练哪个主题，或从 list_progress 最近的主题里选。"
+        lines = [f"未解决的薄弱点（{len(points)} 条，最近的在前）："]
+        lines.extend(f"{i}. {p.topic} —— {p.question}" for i, p in enumerate(points, 1))
+        return "\n".join(lines)
+
+    reg.register(
+        name="list_weak_points",
+        description=(
+            "查询用户还没解决的薄弱点，用于针对性复习或出题。"
+            "用户说「根据我的薄弱点出题」「我哪里还不行」「复习一下我错过的」时先调用它。"
+            "返回主题和用户当时卡住的具体问题；出题前再用 search_notes 检索该主题的笔记原文，"
+            "题目和答案都以笔记为准，不要凭印象出题。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回几条，默认 5",
+                    "minimum": 1,
+                    "maximum": 20,
+                }
+            },
+            "required": [],
+        },
+        handler=list_weak_points,
+    )
+
+    # --- 5. 记薄弱点 ---
+    #两行非空校验，然后写 weak_points 表。去重靠数据库的 UNIQUE 约束。
     async def record_weak_point(topic: str, question: str) -> str:
         topic = (topic or "").strip()
         question = (question or "").strip()
@@ -248,7 +305,8 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         name="record_weak_point",
         description=(
             "记录用户答错或没理解透的点，供后续针对性复习。"
-            "当用户说「这个我没懂」「又错了」「记一下这个薄弱点」时调用。"
+            "用户说「这个我没懂」「又错了」「记一下这个薄弱点」，"
+            "或出题判分后发现答错时调用。"
         ),
         parameters={
             "type": "object",
