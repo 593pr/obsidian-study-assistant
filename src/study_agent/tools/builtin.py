@@ -1,14 +1,3 @@
-"""内置工具。
-
-description 是模型选工具的唯一依据，所以每个 description 都要写清「什么时候用」，
-尤其要写清「什么时候**不该**用」—— 比如时间类问题必须走 list_progress（SQL），
-不能用 search_notes（向量）代替。这个区分是整个项目「长期记忆不用向量」的落地点。
-
-log_progress 是唯一有副作用的工具。它只写自己的数据表，**不碰用户手写的笔记文件**：
-直接往 `学习进度.md` 那个复杂表格里追加，格式一错就毁了用户几个月的手写记录。
-需要 markdown 时由 list_progress 生成，让用户自己决定要不要粘贴。
-"""
-
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -20,43 +9,30 @@ from .base import ToolRegistry
 
 logger = get_logger("tools.builtin")
 
-#单次学习时长最高12小时，超过就不合理了。自评分数 1-5。
 MAX_MINUTES = 720
 MIN_CONFIDENCE, MAX_CONFIDENCE = 1, 5
 
-#拒绝相对时间，必须是绝对日期，YYYY-MM-DD。否则模型会猜错，导致查不到数据。
 def _parse_day(value: str, field: str, today: date) -> date:
-    """解析 ISO 日期，失败时回一句能让模型自纠的话。
-
-    模型很爱传「上周」「11月16日」这种相对或本地化写法。这类参数不能猜：
-    猜错会静默查一个错区间，用户看到的是「上周没学东西」。
-    错误信息里带上今天日期，模型才能把相对时间自己换算成绝对日期。
-    """
     try:
         return date.fromisoformat(value.strip())
     except ValueError as exc:
         raise ToolRejectedError(
             f"{field} 需要 YYYY-MM-DD 的绝对日期，收到「{value}」。"
-            #让模型自己换算相对时间，别让它猜
             f"今天是 {today.isoformat()}，请先换算成具体日期再调用。",
             tool="list_progress",
         ) from exc
 
 
-#每次调用 build_registry() 都会新建一个工具注册表，绑定当前的 retriever 和 store，这样不同实例就不会互相干扰。
 def build_registry(retriever, store: MemoryStore, *, reference_day: date | None = None) -> ToolRegistry:
     reg = ToolRegistry()
 
-    # --- 1. 查笔记 ---
-    #校验 query 非空 → 把 top_k 夹到 1–8 → 调检索器 → 把结果拼成带引用和相似度的文本块。
     async def search_notes(query: str, top_k: int = 5) -> str:
         if not query.strip():
             raise ToolRejectedError("query 不能为空", tool="search_notes")
-        k = max(1, min(int(top_k), 8))  # 上限 8：再多只是浪费上下文
+        k = max(1, min(int(top_k), 8))
         try:
             hits = retriever.search(query, top_k=k)
         except EmptyRetrievalError as exc:
-            # 关键：明确告诉模型「没有依据」，否则它会用常识补一个看起来很对的答案
             return (
                 f"笔记里没有检索到相关内容（{exc}）。\n"
                 "请直接告诉用户「你的笔记里没有这块内容」，不要用自己的知识补充。"
@@ -64,7 +40,6 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         blocks = []
         for hit in hits:
             text = hit.chunk.text.strip()
-            #这里只显示语义相似度vec_score
             blocks.append(f"{hit.ref}（相似度 {hit.vec_score:.2f}）\n{text}")
         return "\n\n---\n\n".join(blocks)
 
@@ -92,8 +67,6 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         handler=search_notes,
     )
 
-    # --- 2. 记录进度（有副作用）---
-    #四道校验——topic 非空、topic ≤ 60 字、minutes 在 1–720、confidence 在 1–5。
     async def log_progress(
         topic: str,
         detail: str = "",
@@ -114,7 +87,6 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
                     f"confidence 必须是 {MIN_CONFIDENCE}-{MAX_CONFIDENCE} 的整数", tool="log_progress"
                 )
 
-        # 统一算出实际写入的日期，补充记录时要用同一个 day 定位
         day = (reference_day or date.today()).isoformat()
         outcome = store.log_study(
             topic, detail=detail or "", minutes=minutes, confidence=confidence, day=day,
@@ -174,28 +146,12 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         handler=log_progress,
     )
 
-    # --- 3. 查学习记录（SQL，精确）---
     async def list_progress(days: int = 7, start_date: str = "", end_date: str = "") -> str:
-        """按时间范围查记录。
-
-        两种用法，语义完全不同，不能混：
-
-        - `days=N`：**含今天**的滚动窗口（今天往前 N 天，首尾都算）。
-          用户问「最近 7 天」时用它。
-        - `start_date` / `end_date`：绝对日期区间，首尾都含。
-          用户说「上周」「11 月 16 号到 22 号」「九月份」时必须用这个。
-
-        为什么非要分开：以 2026-11-23 为今天，「最近 7 天」= 11-17~11-23，
-        而「上周」= 11-16~11-22。同一个 `days=7` 会把上周一（11-16）漏掉，
-        又把今天（本周日）算进去 —— 差的不是一天，是「周」这个单位的边界。
-        """
         today = reference_day or date.today()
 
-        #只给其中一个都可以进入查询
         if start_date or end_date:
             start = _parse_day(start_date, "start_date", today) if start_date else None
             end = _parse_day(end_date, "end_date", today) if end_date else None
-            # 只给结束日期 = 就问那一天；只给开始日期 = 从那天到今天
             if start is None:
                 start = end or today
             if end is None:
@@ -206,15 +162,13 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
                     "区间反了",
                     tool="list_progress",
                 )
-            
-        #days 在日期路径下完全不校验，也不使用。
+
         else:
             if not isinstance(days, int) or not 1 <= days <= 90:
                 raise ToolRejectedError("days 必须是 1-90 的整数", tool="list_progress")
             end = today
             start = end - timedelta(days=days - 1)
 
-        #查数据库，返回 Markdown 列表。没有记录就告诉模型「没学东西」。
         entries = store.study_between(start.isoformat(), end.isoformat())
         span = start.isoformat() if start == end else f"{start.isoformat()} ~ {end.isoformat()}"
         if not entries:
@@ -256,7 +210,6 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         handler=list_progress,
     )
 
-    # --- 4. 查薄弱点 ---
     async def list_weak_points(limit: int = 5) -> str:
         n = max(1, min(int(limit or 5), 20))
         points = store.weak_points(n)
@@ -289,8 +242,6 @@ def build_registry(retriever, store: MemoryStore, *, reference_day: date | None 
         handler=list_weak_points,
     )
 
-    # --- 5. 记薄弱点 ---
-    #两行非空校验，然后写 weak_points 表。去重靠数据库的 UNIQUE 约束。
     async def record_weak_point(topic: str, question: str) -> str:
         topic = (topic or "").strip()
         question = (question or "").strip()

@@ -1,11 +1,3 @@
-"""混合检索测试。
-
-核心断言三件事：
-1. 相关的结果排第一
-2. top_k 只截返回条数，不影响召回深度（混用会让融合失效）
-3. 没有依据时拒答，而不是把弱相关内容丢给 LLM
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -70,16 +62,6 @@ def test_semantic_weight_validated(tmp_path, embedder) -> None:
 
 
 def test_bm25_scores_are_computed(tmp_path, embedder) -> None:
-    """BM25 路必须真的参与：字面命中要产生非零分数。
-
-    注意语料至少要 3 篇：BM25Okapi 的 IDF = log(N-df+0.5) - log(df+0.5)，
-    当 df = N/2 时（2 篇语料里词只出现在 1 篇）IDF 恰好为 0，
-    检索分数恒为零 —— 这不是 bug，是 BM25 在小语料上的退化，写测试时要避开。
-
-    更极端的「语义完全漏、BM25 独有」场景用假 embedder 造不出来
-    （假 embedder 按关键词生成向量，字面和语义必然一致），
-    真实模型下的人工验收见 README 的检索示例。
-    """
     r = _build(
         tmp_path,
         embedder,

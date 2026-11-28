@@ -1,9 +1,3 @@
-"""向量库测试。
-
-重点覆盖「错位」：chunks.jsonl 和 vectors.npy 行数不一致时必须报错，
-因为错位不会抛异常，只会让检索返回完全无关的内容 —— 这种错误最难发现。
-"""
-
 from __future__ import annotations
 
 import json
@@ -50,7 +44,6 @@ def test_delete_path(tmp_path, embedder) -> None:
 
     assert store.delete_path("x.md") == 1
     assert store.paths == {"y.md"}
-    # 再删一次应该返回 0，不报错
     assert store.delete_path("x.md") == 0
 
 
@@ -71,7 +64,6 @@ def test_row_count_mismatch_raises(tmp_path, embedder) -> None:
     store.upsert(chunks, embedder.encode([c.text for c in chunks]))
     store.save()
 
-    # 手工制造错位：删掉一行 chunk 但保留两个向量
     vecs = np.load(tmp_path / VECTORS_FILE)
     np.save(tmp_path / VECTORS_FILE, np.vstack([vecs, vecs]))
 

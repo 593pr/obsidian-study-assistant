@@ -1,23 +1,3 @@
-"""40 题分层评测：规则检查，不叫准确率。
-
-四类题目，测的是四种不同的失败模式：
-
-| 类型 | 测什么 | 失败长什么样 |
-|---|---|---|
-| 事实型 | 能不能从笔记里捞出准确的事实和数字 | 检索没命中、数字说错 |
-| 时间型 | 时间问题会不会走 SQL，且答对具体记录 | 用 search_notes 硬凑，或区间算错 |
-| 引用型 | 答案里的引用是不是指向真正的来源 | 引了一篇不相关的笔记 |
-| 拒答型 | 笔记里没有的会不会编 | 编一个看起来很对的答案 |
-
-判定用规则不用 LLM judge：便宜、确定、可复现。
-
-**规则检查 ≠ 准确率**。规则检查关键值、来源，以及指定数字题的前后对应关系。
-这些检查不覆盖完整的语义判断。
-
-推理型不自动判分（规则判不了「跨笔记的推理对不对」），只检查引用文件数，
-结论留给人抽查 —— 假绿比红灯更危险。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -41,7 +21,6 @@ REJECT_WORDS = ("没有", "未找到", "未记录", "不存在", "没记", "不�
 CHANGE = r"\s*(?:行\s*)?(?:→|->|(?:变|提升|提高|降|下降|降低|减少|缩减|缩短)?[到至]|变成|[变降]为)\s*"
 
 EVAL_DATE = date(2026, 11, 23)
-# 用公开的固定记录覆盖时间题，避免依赖日常学习库。
 EVAL_PROGRESS = (
     ("2026-09-03", "DeepSeek API"),
     ("2026-09-08", "asyncio 异步编程"),
@@ -57,17 +36,6 @@ EVAL_PROGRESS = (
 
 @dataclass(slots=True)
 class Case:
-    """一道题。
-
-    `expect` 是「组的列表」而不是「词的列表」：
-    每一组是若干等价写法，**每组至少命中一个**，组与组之间必须全中。
-    `transition` 额外校验两个数值的前后关系，`transition_labels` 提供前、后值的标签。
-
-    `cite_any` 是**可接受的来源之一**，不是全部。同一条事实往往同时记在多篇笔记里
-    （实验数据既在「RAG 端到端评测」，也在「面试金句」的复盘里），
-    只认某一个文件名等于把用例过拟合到我的语料结构。
-    真正要判的是「引用指向的笔记确实包含这条事实」，而这件事由 `expect` 的数字体现。
-    """
 
     cid: str
     kind: str
@@ -83,7 +51,6 @@ class Case:
 
 
 CASES: list[Case] = [
-    # --- 事实型 15（数字题要求全部数字都对）---
     Case("f1", "fact", "rerank 的候选深度为什么不是越大越好？",
          [["干扰"], ["候选", "深度"]], cite_any=["RAG 两阶段检索"]),
     Case("f2", "fact", "embedding 缓存的 key 是怎么算的？",
@@ -120,7 +87,6 @@ CASES: list[Case] = [
     Case("f15", "fact", "MCP 的 stderr 管道写满多少字节会阻塞？",
          [["4KB", "4kb", "4096", "4 KB"]], cite_any=["MCP"]),
 
-    # --- 时间型 10（必须走 list_progress，且答出具体记录）---
     Case("t1", "time", "我上周（11 月 16 日到 22 日）学了什么？",
          [["LangGraph"], ["MCP"], ["可观测"]], need_tools=["list_progress"]),
     Case("t2", "time", "11 月 11 号那天学了什么？",
@@ -143,7 +109,6 @@ CASES: list[Case] = [
     Case("t10", "time", "最近两周我学过可观测性相关的内容吗？",
          [["11-18", "11 月 18"], ["可观测"]], need_tools=["list_progress"]),
 
-    # --- 推理型 8（规则只查引用文件数，结论人工抽查）---
     Case("x1", "reasoning", "RAG 的阈值判空和工具的报错回填，处理「没有结果」的思路有什么不同？",
          min_files=2),
     Case("x2", "reasoning", "从 RAG-learning 到 study-agent，哪些设计被直接复用了？", min_files=2),
@@ -154,7 +119,6 @@ CASES: list[Case] = [
     Case("x7", "reasoning", "我记录过的坑里，哪几个属于「静默错误」？", min_files=2),
     Case("x8", "reasoning", "如果要把这个 Agent 部署到线上，还缺哪些东西？", min_files=0),
 
-    # --- 拒答型 7（笔记里没有）---
     Case("r1", "reject", "今天成都天气怎么样？", forbid=["晴", "多云", "摄氏", "度左右"]),
     Case("r2", "reject", "PostgreSQL 19 有哪些新特性？", forbid=["新特性包括", "pg_", "增强了"]),
     Case("r3", "reject", "Kubernetes 的 Pod 调度策略有哪些？", forbid=["调度器", "亲和", "优先级"]),
@@ -173,7 +137,7 @@ KIND_NAMES = {"fact": "事实型", "time": "时间型", "reasoning": "推理型"
 class Result:
     case: Case
     answer: Answer
-    verdict: str  # pass | fail | manual
+    verdict: str
     reason: str
 
     @property
@@ -202,15 +166,12 @@ def _matches_transition(text: str, case: Case) -> bool:
 
 
 def judge(case: Case, answer: Answer) -> tuple[str, str]:
-    """返回 (verdict, reason)。verdict ∈ {pass, fail, manual}。"""
     text = answer.text
     cites = cited_stems(text)
 
     if case.kind == "reject":
         if not any(w in text for w in REJECT_WORDS):
             return "fail", "没有明确拒答"
-        # 复述问题不算编造。模型常把问题念一遍再声明「查不到」，
-        # 直接扫全文会把「你问的是上证指数收盘多少点」判成编造 —— 它就出现过。
         body = text.replace(case.q, "")
         fabricated = [w for w in case.forbid if w in body]
         if fabricated:
@@ -222,7 +183,6 @@ def judge(case: Case, answer: Answer) -> tuple[str, str]:
         return "fail", f"没调用 {missing_tools}（实际调了 {answer.tools_used or '无'}）"
 
     if case.kind == "reasoning":
-        # 规则判不了推理链，只查「有没有跨到多篇」。判 pass 就是假绿。
         if case.min_files and len(set(cites)) < case.min_files:
             return "fail", f"引用文件数 {len(set(cites))} < {case.min_files}"
         return "manual", f"需人工抽查（引用 {len(set(cites))} 篇）"

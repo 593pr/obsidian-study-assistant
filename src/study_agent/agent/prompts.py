@@ -1,15 +1,3 @@
-"""提示词。
-
-system prompt 的每一条规则都对应一个前面已经建好的能力：
-- 「只用检索到的内容」→ 检索层的阈值判空 + 工具的拒答文案
-- 「时间问题用 list_progress」→ 长期记忆走 SQL 而不是向量
-- 「保留引用」→ chunk 的 [[文件#标题]] 格式
-- 「出题前查薄弱点、判题前重检索」→ list_weak_points / search_notes / record_weak_point
-
-提示词不是许愿池。写进去的每条要求，系统里都得有对应的机制兜底，
-否则模型会答应得很好，然后该编还是编。
-"""
-
 from __future__ import annotations
 
 SYSTEM_RULES = """## 回答规则
@@ -40,11 +28,6 @@ SYSTEM_RULES = """## 回答规则
 
 
 def build_system_prompt(domain: str = "") -> str:
-    """把可配置的领域描述拼进通用规则。
-
-    `domain` 说明「谁在用、笔记库大概是什么主题」，由 ASSISTANT_DOMAIN 传入。
-    换笔记领域只改配置，不用动提示词代码；留空则退化为通用学习助手。
-    """
     intro = "你是用户的学习助手。"
     domain = (domain or "").strip()
     if domain:

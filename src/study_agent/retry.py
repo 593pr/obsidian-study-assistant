@@ -1,12 +1,3 @@
-"""异步重试。
-
-为什么不用 `time.sleep`：FastAPI 里一次请求卡在 sleep 会把整个事件循环堵住，
-其他请求全部排队。这里必须 `await asyncio.sleep`。
-
-只重试 RetryableError。PermanentError、编程错误（TypeError/KeyError）一律直接抛，
-重试它们只会把 bug 变成「慢的 bug」。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -49,7 +40,6 @@ def async_retry(
                         extra={"fields": {"attempt": attempt, "delay_s": round(delay, 2)}},
                     )
                     await asyncio.sleep(delay)
-            # 逻辑上不可达：循环内要么 return 要么 raise
             raise RetryableError("重试逻辑异常：未执行的代码路径")
 
         return wrapper

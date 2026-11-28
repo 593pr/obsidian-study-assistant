@@ -1,9 +1,3 @@
-"""API 层测试。
-
-注入假 service，不加载模型、不调真实 LLM —— 接口测试要秒级跑完，
-一旦依赖真实模型，CI 会慢到没人愿意等，最后就没人跑 CI 了。
-"""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -87,7 +81,6 @@ def test_stream_emits_ordered_events(client) -> None:
     resp = client.post("/ask/stream", json={"question": "rerank 深度"})
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/event-stream")
-    # 关键：不能缓冲，否则前端看到的是「等 30 秒然后一次性出现」
     assert resp.headers["x-accel-buffering"] == "no"
 
     text = resp.text
@@ -116,12 +109,11 @@ def test_history_404_for_unknown_session(client) -> None:
 
 
 def test_stream_reports_failure_before_first_token(tmp_path) -> None:
-    """检索/压缩在吐字前失败时，必须发 error 事件，而不是直接断开连接。"""
 
     class BrokenService(FakeService):
         async def ask_stream(self, question: str, session_id: str | None = None):
             raise RuntimeError("检索不可用")
-            yield  # pragma: no cover - 让这个方法成为 async generator
+            yield  # pragma: no cover
 
     with TestClient(create_app(BrokenService(tmp_path))) as c:
         resp = c.post("/ask/stream", json={"question": "问题"})
@@ -132,7 +124,6 @@ def test_stream_reports_failure_before_first_token(tmp_path) -> None:
 
 
 def test_startup_warms_up_embedding_model(monkeypatch) -> None:
-    """模型不能在第一个真实请求时才加载。"""
     calls: list[list[str]] = []
 
     class FakeEmbedder:

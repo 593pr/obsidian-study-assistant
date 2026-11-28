@@ -1,19 +1,3 @@
-"""冒烟验证：用固定用例批量跑，输出可复现的结果表。
-
-为什么不能只手动问一次：
-单次成功可能是运气 —— 检索碰巧命中、模型碰巧听话。
-固定用例才能回答「改了 prompt 之后是变好还是变差」，这也是后面 40 题评测集的雏形。
-
-判定用规则而不是 LLM judge：规则便宜、确定、可复现。
-代价是它测不了「答案好不好」，只测「该出现的信息出现了没有」。
-
-用法：
-    python evals/smoke.py            # 跑全部用例
-    python evals/smoke.py --only fact  # 只跑事实型
-
-注意：使用独立的 smoke.db，不污染正式的会话记录。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -36,7 +20,7 @@ REF_RE = re.compile(r"\[\[[^\]]+\]\]")
 class Case:
     name: str
     question: str
-    kind: str  # fact | time | reject | tool
+    kind: str
     expect: list[str] = field(default_factory=list)
     forbid: list[str] = field(default_factory=list)
     need_ref: bool = False
@@ -134,7 +118,7 @@ async def run_case(svc: StudyAgentService, case: Case) -> Result:
     try:
         answer = await svc.ask(case.question)
         passed, reason = judge(case, answer)
-    except Exception as exc:  # noqa: BLE001 - 用例失败不该中断整轮
+    except Exception as exc:  # noqa: BLE001
         answer = Answer(text="", latency_ms=0)
         passed, reason = False, f"异常：{type(exc).__name__}: {exc}"
     return Result(case=case, answer=answer, passed=passed, reason=reason)
@@ -142,7 +126,6 @@ async def run_case(svc: StudyAgentService, case: Case) -> Result:
 
 async def main(only: str | None) -> int:
     settings = Settings()
-    # 独立数据库：验证过程会把「今天学了 SSE」写进学习档案，别污染正式库
     settings = settings.model_copy(update={"database_url": "sqlite:///./cache/smoke.db"})
     svc = StudyAgentService.build(settings)
     if svc.index_size == 0:

@@ -1,9 +1,3 @@
-"""Embedding 封装。
-
-懒加载：模型 100MB，import 时就加载会让启动和单元测试都变慢。
-测试里依赖注入一个假的 embedder 即可，不需要真实模型。
-"""
-
 from __future__ import annotations
 
 from typing import Any
@@ -35,10 +29,6 @@ class Embedder:
         return int(self.model.get_sentence_embedding_dimension())
 
     def encode(self, texts: list[str]) -> np.ndarray:
-        """返回 L2 归一化后的 float32 矩阵。
-
-        归一化之后余弦相似度等于点积 —— 检索时少算一步，也避免每次都要除模长。
-        """
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
         with timed(logger, "embedder.encode", n=len(texts)):

@@ -1,5 +1,3 @@
-"""system prompt 组装：领域描述可配置，通用规则始终保留。"""
-
 from __future__ import annotations
 
 from study_agent.agent.prompts import build_system_prompt

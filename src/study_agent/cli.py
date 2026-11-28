@@ -1,13 +1,3 @@
-"""命令行入口。
-
-index（建/更新索引）、search（只检索，不要 API key）、ask（问一次）、chat（多轮）、
-stats（看索引构成）、import-progress（导入历史表格）、seed-demo（灌演示数据）。
-
-输出刻意带上轮数、耗时、成本 —— 这三项是「能自己排查问题」和「只能靠猜」的区别。
-`search` 单独存在，是为了让别人不用 API key 也能验证检索质量：
-一个只能「信我」的 demo，等于没有 demo。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -82,12 +72,6 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
 
 async def _chat_loop(svc: StudyAgentService, session: str | None) -> None:
-    """整个多轮对话跑在同一个事件循环里。
-
-    不能每问一次就 `asyncio.run` 一次：`LLMClient` 里的 AsyncOpenAI 客户端
-    会绑定到第一次使用的 loop，并留下 keep-alive 连接。loop 关闭后再复用，
-    第二次提问就会在清理连接时报 `RuntimeError: Event loop is closed`。
-    """
     print(f"索引 {svc.index_size} chunks。输入问题，空行或 Ctrl-C 退出。")
     while True:
         try:
@@ -103,7 +87,6 @@ async def _chat_loop(svc: StudyAgentService, session: str | None) -> None:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    """只跑检索，不调 LLM —— 不需要 API key 就能验证召回质量。"""
     settings = Settings()
     settings.validate_ready()
     indexer = NoteIndexer.build(settings)
@@ -114,7 +97,6 @@ def cmd_search(args: argparse.Namespace) -> int:
     try:
         hits = retriever.search(args.query, top_k=args.top_k)
     except EmptyRetrievalError as exc:
-        # 拒答不是错误：最高分没过阈值，说明笔记里真没有
         print(f"没有检索到相关内容（{exc}）")
         return 1
     for i, hit in enumerate(hits, 1):
@@ -127,7 +109,6 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_seed_demo(args: argparse.Namespace) -> int:
-    """灌入演示学习记录（日期相对于今天，所以「上周」「最近 7 天」永远有意义）。"""
     settings = Settings()
     store = MemoryStore(settings.database_url)
     path = Path(args.file)
@@ -156,7 +137,6 @@ def cmd_seed_demo(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    """看一眼索引里都有什么，排查「为什么搜不到」的第一步。"""
     settings = Settings()
     indexer = NoteIndexer.build(settings)
     store = indexer.store
@@ -175,7 +155,6 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_import(args: argparse.Namespace) -> int:
-    """把已有的 学习进度.md 表格导入学习档案。"""
     settings = Settings()
     store = MemoryStore(settings.database_url)
     stats = import_progress(store, settings.progress_path, dry_run=args.dry_run)

@@ -1,9 +1,3 @@
-"""增量索引测试。
-
-这是「长期可用的索引」和「一次性 demo 索引」的分界线：
-改一个文件只重建一个、删掉文件索引里也要消失。
-"""
-
 from __future__ import annotations
 
 from argparse import Namespace
@@ -56,14 +50,13 @@ def test_second_sync_skips_everything(tmp_path, embedder) -> None:
 
 
 def test_unchanged_content_with_new_mtime_is_skipped(tmp_path, embedder) -> None:
-    """mtime 变了但内容没变，不该触发重建。Obsidian 同步就会这样。"""
     s = _settings(tmp_path)
     path = s.vault_path / "a.md"
     _write(s.vault_path, "a.md", "# A\n\nrerank 精排\n")
     idx = _indexer(s, embedder)
     idx.sync()
 
-    path.touch()  # 只改 mtime
+    path.touch()
     stats = idx.sync()
     assert stats.updated == 0
     assert stats.unchanged == 1
@@ -98,11 +91,6 @@ def test_deleted_file_leaves_index(tmp_path, embedder) -> None:
 
 
 def test_emptied_note_purges_its_chunks(tmp_path, embedder) -> None:
-    """文件还在但内容被清空 —— 旧 chunk 不能留在索引里。
-
-    这是「增量」最容易漏掉的一支：`to_build` 只负责「重建」，
-    而一个切不出 chunk 的文件根本走不到 upsert，于是旧内容永久残留。
-    """
     s = _settings(tmp_path)
     _write(s.vault_path, "a.md", "# A\n\nrerank 精排\n")
     idx = _indexer(s, embedder)
@@ -116,7 +104,6 @@ def test_emptied_note_purges_its_chunks(tmp_path, embedder) -> None:
 
 
 def test_note_reduced_to_heading_only_purges_chunks(tmp_path, embedder) -> None:
-    """只剩标题的文件切不出正文块，同样要清掉旧内容。"""
     s = _settings(tmp_path)
     _write(s.vault_path, "a.md", "# A\n\nrerank 精排\n")
     idx = _indexer(s, embedder)
@@ -128,7 +115,6 @@ def test_note_reduced_to_heading_only_purges_chunks(tmp_path, embedder) -> None:
 
 
 def test_cleared_vault_purges_index(tmp_path, embedder) -> None:
-    """整个笔记库被清空，索引必须跟着清空。"""
     s = _settings(tmp_path)
     _write(s.vault_path, "a.md", "# A\n\nrerank\n")
     _write(s.vault_path, "b.md", "# B\n\nbm25\n")
@@ -144,17 +130,12 @@ def test_cleared_vault_purges_index(tmp_path, embedder) -> None:
 
 
 def test_lost_vectors_triggers_rebuild(tmp_path, embedder) -> None:
-    """vectors.npy 丢了但 manifest 还在：不能因为 hash 相同就跳过。
-
-    清单描述的是「上次建过什么」，不是「索引里现在有什么」。
-    只信清单会把一个空索引一直报成「无需更新」。
-    """
     s = _settings(tmp_path)
     _write(s.vault_path, "a.md", "# A\n\nrerank\n")
     _indexer(s, embedder).sync()
 
     (s.index_dir / "vectors.npy").unlink()
-    idx = _indexer(s, embedder)  # 新实例 = 模拟重启后重新加载
+    idx = _indexer(s, embedder)
     assert idx.store.size == 0
 
     stats = idx.sync()
@@ -163,11 +144,6 @@ def test_lost_vectors_triggers_rebuild(tmp_path, embedder) -> None:
 
 
 def test_lost_manifest_still_purges_deleted_notes(tmp_path, embedder) -> None:
-    """manifest 丢了也要删得掉已经不存在的笔记。
-
-    否则那篇笔记会永久留在索引里被检索出来 —— 用户以为删了，
-    助手还在引用一个不存在的文件。
-    """
     s = _settings(tmp_path)
     _write(s.vault_path, "a.md", "# A\n\nrerank\n")
     _write(s.vault_path, "b.md", "# B\n\nbm25\n")
@@ -182,7 +158,6 @@ def test_lost_manifest_still_purges_deleted_notes(tmp_path, embedder) -> None:
 
 
 def test_partial_index_loss_rebuilds_missing_file(tmp_path, embedder) -> None:
-    """只丢了一篇的向量，也只重建那一篇，其余仍然跳过。"""
     s = _settings(tmp_path)
     _write(s.vault_path, "a.md", "# A\n\nrerank\n")
     _write(s.vault_path, "b.md", "# B\n\nbm25\n")
@@ -193,7 +168,7 @@ def test_partial_index_loss_rebuilds_missing_file(tmp_path, embedder) -> None:
     idx.store.save()
 
     stats = idx.sync()
-    assert stats.unchanged == 1  # a.md 不受牵连
+    assert stats.unchanged == 1
     assert stats.added + stats.updated == 1
     assert idx.store.paths == {"a.md", "b.md"}
 
@@ -237,7 +212,6 @@ def test_cli_force_rebuilds_corrupt_index(tmp_path, embedder, monkeypatch, filen
 
 
 def test_nested_paths_use_forward_slash(tmp_path, embedder) -> None:
-    """索引里的路径统一正斜杠，否则 Windows 和 Linux CI 算出的 chunk id 不一致。"""
     s = _settings(tmp_path)
     _write(s.vault_path, "概念/RAG.md", "# RAG\n\nrerank 精排\n")
 
@@ -248,7 +222,6 @@ def test_nested_paths_use_forward_slash(tmp_path, embedder) -> None:
 
 
 def test_embed_input_prefixes_heading(tmp_path, embedder) -> None:
-    """编码文本要带标题路径，但存给用户的原文不带。"""
     s = _settings(tmp_path)
     _write(s.vault_path, "a.md", "# 顶层\n\n## 子节\n\nrerank 精排\n")
     idx = _indexer(s, embedder)
